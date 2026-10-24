@@ -346,6 +346,120 @@ For configuration or application updates, the following properties apply:
         ...
 
 
+Support for Mender
+------------------
+
+The `Mender`_ Server is supported by the Lua Suricatta module
+``suricatta/server_mender.lua`` (cf. Section `Support for Suricatta Modules in Lua`_),
+using the Mender device API. If enabled via ``CONFIG_SURICATTA_MENDER``, the
+module is embedded into the SWUpdate binary. It needs OpenSSL.
+
+A Mender Server delivers updates as Mender Artifacts. The SWU is put into an
+artifact as payload of type ``swu`` with `SWUGenerator`_, after the SWU has
+been created and signed:
+
+.. code::
+
+    swugenerator -o update.mender mender -i update.swu \
+        -N release-2 -D <device type>
+
+The artifact name defaults to the ``version`` in ``sw-description``, and ``-D``
+can be repeated for more device types. Mender's own tool does the same:
+
+.. code::
+
+    mender-artifact write module-image -T swu -f update.swu \
+        -n release-2 -t <device type> -o update.mender
+
+.. _SWUGenerator:  https://github.com/sbabic/swugenerator
+
+The artifact is not stored on the device: the SWU is taken out of it while it
+is downloaded, and installed as it streams. The checksums of the artifact's
+manifest are verified, and the end of the SWU reaches the installer only if the
+whole artifact is valid. ``manifest.sig`` is not verified, the SWU has its own
+signature. Mender state scripts are ignored, and artifacts with more than one
+payload or augmented artifacts are refused.
+
+The module does the following:
+
+- It authenticates the device with a request signed by the device key. The key
+  is created at the first start. Until the device is accepted on the server,
+  the requests are refused and the module tries again at every poll.
+- It sends the inventory: device type, artifact name, SWUpdate version and the
+  output of an optional inventory script.
+- It polls for deployments, checks the device type and installs the update,
+  reporting ``downloading`` and then ``rebooting``. A deployment aborted on the
+  server stops the download. An artifact that is already installed is
+  reported as ``already-installed``.
+- After an installation, the persistent state is ``INSTALLED`` and the module
+  waits. The new system confirms the update with the state ``TESTING``
+  (``-c ok``), or rejects it with ``FAILED`` (``-c failed``); the module then
+  reports ``success`` or ``failure`` and stores the new artifact name.
+
+The module keeps its state in variables, not in files: the name of the installed
+artifact (``mender_artifact_name``) and the deployment waiting for confirmation
+(``mender_deployment``, ``mender_deployment_artifact``). With ``namespace`` set,
+they are SWUpdate variables in that namespace of the libubootenv configuration
+(see ``fwenv-config-location`` in the ``globals`` section); otherwise they are in
+the bootloader environment.
+
+The configuration is read from the ``suricatta`` section of the configuration file:
+
+.. code::
+
+    suricatta :
+    {
+        url = "https://hosted.mender.io";
+        device_type = "board";
+        tenant_token = "...";
+        artifact_name = "release-1";
+        polldelay = 1800;
+    };
+
++----------------------+-------------------------------------------------------+
+| Setting              | Meaning                                               |
++======================+=======================================================+
+| url                  | Mender Server URL (mandatory)                         |
++----------------------+-------------------------------------------------------+
+| device_type          | device type (mandatory)                               |
++----------------------+-------------------------------------------------------+
+| tenant_token         | tenant token, for hosted Mender                       |
++----------------------+-------------------------------------------------------+
+| private_key          | device key, created if missing                        |
+|                      | (default ``/var/lib/swupdate/mender-key.pem``)        |
++----------------------+-------------------------------------------------------+
+| key_type             | type of a new key: ``ed25519`` (default), ``ec`` or   |
+|                      | ``rsa``                                               |
++----------------------+-------------------------------------------------------+
+| namespace            | libubootenv namespace for the state; if not set, the  |
+|                      | bootloader environment is used                        |
++----------------------+-------------------------------------------------------+
+| artifact_name        | name of the installed artifact, used until a name is  |
+|                      | stored by an update                                   |
++----------------------+-------------------------------------------------------+
+| identity_script      | program printing the identity as ``key=value`` lines, |
+|                      | as ``mender-device-identity``                         |
++----------------------+-------------------------------------------------------+
+| id                   | identity ``{"id": <id>}`` if there is no script;      |
+|                      | without both, the MAC address is used                 |
++----------------------+-------------------------------------------------------+
+| inventory_script     | program printing more inventory as ``key=value``      |
++----------------------+-------------------------------------------------------+
+| inventory_interval   | seconds between inventory updates (default 28800)     |
++----------------------+-------------------------------------------------------+
+| abort_check_interval | seconds between checks for an abort while downloading |
+|                      | (default 30)                                          |
++----------------------+-------------------------------------------------------+
+| payload_type         | payload type of the artifact (default ``swu``)        |
++----------------------+-------------------------------------------------------+
+
+The channel settings (``cafile``, ``sslkey``, ``retries``, ...) apply as for the
+other modules. The artifact is downloaded without the device token, as the
+server hands out a link to the storage.
+
+.. _Mender:  https://mender.io
+
+
 Support for general purpose HTTP server
 ---------------------------------------
 

@@ -63,6 +63,23 @@ config SURICATTA_WFX
 	  Support for wfx server.
 	  https://www.github.com/siemens/wfx
 
+config SURICATTA_MENDER
+	bool "Mender Server support"
+	depends on SURICATTA_LUA
+	depends on SSL_IMPL_OPENSSL
+	depends on !SURICATTA_WFX
+	select HASH_VERIFY
+	select MENDER_ARTIFACT
+	select EMBEDDED_SURICATTA_LUA
+	help
+	  Support for the Mender Server, with its device API.
+	  Deployments are Mender Artifacts with a SWU as payload
+	  of type "swu"; the SWU is unwrapped while it is downloaded.
+	  https://mender.io
+
+comment "Mender Server support needs OpenSSL"
+	depends on SURICATTA_LUA && !SSL_IMPL_OPENSSL
+
 config EMBEDDED_SURICATTA_LUA
 	bool "Embed Suricatta Lua module in SWUpdate binary"
 	depends on SURICATTA_LUA
@@ -81,8 +98,9 @@ config EMBEDDED_SURICATTA_LUA
 config EMBEDDED_SURICATTA_LUA_SOURCE
 	string "Suricatta Lua module file"
 	depends on EMBEDDED_SURICATTA_LUA
-	default "swupdate_suricatta.lua" if !SURICATTA_WFX
 	default "suricatta/server_wfx.lua" if SURICATTA_WFX
+	default "suricatta/server_mender.lua" if SURICATTA_MENDER
+	default "swupdate_suricatta.lua"
 	help
 	  Path to the Suricatta Lua module source code file to
 	  be embedded into the SWUpdate binary.
