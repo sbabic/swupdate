@@ -457,6 +457,16 @@ The channel settings (``cafile``, ``sslkey``, ``retries``, ...) apply as for the
 other modules. The artifact is downloaded without the device token, as the
 server hands out a link to the storage.
 
+To try the module without a Mender Server, ``examples/suricatta/server_mender.py``
+is a mock of the device API. It accepts the device, verifies its signed requests,
+offers one deployment and logs what the device reports. It deploys a Mender
+Artifact, or wraps a SWU into one:
+
+.. code::
+
+    ./examples/suricatta/server_mender.py --swu update.swu --name release-2 \
+        --device-type board
+
 .. _Mender:  https://mender.io
 
 
