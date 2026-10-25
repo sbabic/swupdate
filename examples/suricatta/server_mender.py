@@ -136,8 +136,27 @@ class Server:
     verify = True
     attempts = {}           # public key -> authentication requests
     tokens = {}             # token -> identity
-    aborted = False
+    aborted = False         # the deployment is aborted: its status is refused
     api_v1 = False          # no v2 deployments API, as an older server
+    rate = 0                # download rate limit in bytes/s, 0: none
+    events = []             # what the devices sent, for tests
+
+    @classmethod
+    def record(cls, kind, **data):
+        with cls.lock:
+            cls.events.append(dict(data, type=kind))
+
+    @classmethod
+    def reset(cls):
+        """Forget devices, deployment and events"""
+        with cls.lock:
+            cls.deployment = None
+            cls.attempts = {}
+            cls.tokens = {}
+            cls.aborted = False
+            cls.api_v1 = False
+            cls.rate = 0
+            cls.events = []
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -145,6 +164,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def log_message(self, fmt, *args):
         logging.debug("%s %s", self.address_string(), fmt % args)
+
+    def handle(self):
+        try:
+            super().handle()
+        except (BrokenPipeError, ConnectionResetError):
+            # the device stops reading, e.g. after it rejected an artifact
+            logging.debug("connection closed by %s", self.address_string())
 
     def reply(self, code, body=b"", ctype="application/json"):
         if isinstance(body, str):
@@ -176,9 +202,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif self.path.startswith("/api/devices/v2/deployments/device/deployments/next"):
             if Server.api_v1:
                 logging.info("v2 deployments API requested, answering 404 as an older server")
+                Server.record("next", api="v2", refused=True)
                 self.reply(404, '{"error": "not found"}')
             elif self.identity() is not None:
                 provides = json.loads(body).get("device_provides", {})
+                Server.record("next", api="v2", provides=provides)
                 self.next_deployment(provides.get("artifact_name"), provides.get("device_type"))
         else:
             self.reply(404, "{}")
@@ -188,8 +216,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if self.identity() is not None:
                 query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
                 logging.info("v1 deployments API")
-                self.next_deployment(query.get("artifact_name", [None])[0],
-                                     query.get("device_type", [None])[0])
+                provides = {k: v[0] for k, v in query.items()}
+                Server.record("next", api="v1", provides=provides)
+                self.next_deployment(provides.get("artifact_name"), provides.get("device_type"))
         elif self.path.startswith("/artifacts/"):
             self.download()
         else:
@@ -211,16 +240,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
             status = json.loads(body).get("status")
             with Server.lock:
                 aborted = Server.aborted
-                if not aborted and status in FINAL and Server.deployment \
-                        and Server.deployment["id"] == dep_id:
+                current = Server.deployment and Server.deployment["id"] == dep_id
+                # an aborted deployment is not offered anymore
+                if current and (aborted or status in FINAL):
                     Server.deployment = None
             logging.info("%s: deployment %s: %s%s", identity, dep_id, status,
                          " (aborted, refused)" if aborted else "")
+            Server.record("status", deployment=dep_id, status=status, refused=aborted)
             self.reply(409 if aborted else 204)
         elif parts[-1] == "log":
-            for m in json.loads(body).get("messages", []):
+            messages = json.loads(body).get("messages", [])
+            for m in messages:
                 logging.warning("%s: deployment %s log: %s %s", identity, dep_id,
                                 m.get("level"), m.get("message"))
+            Server.record("log", deployment=dep_id, messages=messages)
             self.reply(204)
         else:
             self.reply(404, "{}")
@@ -235,6 +268,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         attributes = {a["name"]: a["value"] for a in json.loads(body)}
         logging.info("%s: inventory %s", identity, json.dumps(attributes, sort_keys=True))
+        Server.record("inventory", identity=identity, attributes=attributes)
         self.reply(200)
 
     def authenticate(self, body):
@@ -243,6 +277,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         identity = request.get("id_data", "")
         if Server.verify and not verify_signature(pubkey, body, self.headers.get("X-MEN-Signature", "")):
             logging.error("%s: invalid signature", identity)
+            Server.record("auth", identity=identity, pubkey=pubkey, valid=False, accepted=False)
             self.reply(401, '{"error": "invalid signature"}')
             return
         with Server.lock:
@@ -253,6 +288,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             else:
                 token = base64.urlsafe_b64encode(os.urandom(24)).decode()
                 Server.tokens[token] = identity
+        Server.record("auth", identity=identity, pubkey=pubkey, valid=True,
+                      accepted=token is not None)
         if token is None:
             logging.info("%s: not accepted yet (%d/%d)", identity, n + 1, Server.accept_after)
             self.reply(401, '{"error": "device not accepted"}')
@@ -287,9 +324,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         if "Authorization" in self.headers:
             logging.warning("artifact download with a device token")
-        if self.command == "GET":
-            logging.info("downloading %s", d["id"])
-        self.reply(200, d["artifact"], "application/octet-stream")
+        rate = Server.rate
+        if self.command != "GET" or not rate:
+            if self.command == "GET":
+                logging.info("downloading %s", d["id"])
+                Server.record("download", deployment=d["id"], token="Authorization" in self.headers)
+            self.reply(200, d["artifact"], "application/octet-stream")
+            return
+        logging.info("downloading %s at %d bytes/s", d["id"], rate)
+        Server.record("download", deployment=d["id"], token="Authorization" in self.headers)
+        data = d["artifact"]
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        step = 16 * 1024
+        try:
+            for i in range(0, len(data), step):
+                self.wfile.write(data[i:i + step])
+                time.sleep(step / rate)
+        except (BrokenPipeError, ConnectionResetError):
+            logging.info("download of %s stopped by the device", d["id"])
 
 
 class ThreadingServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -313,7 +368,9 @@ def main():
     parser.add_argument("--api-v1", action="store_true",
                         help="answer 404 to the v2 deployments API, as an older server")
     parser.add_argument("--abort", action="store_true",
-                        help="refuse every status of the deployment with 409, as for an aborted deployment")
+                        help="abort the deployment: its first status is refused with 409")
+    parser.add_argument("--rate", type=int, default=0,
+                        help="limit the download to RATE KiB/s, e.g. to abort it meanwhile")
     parser.add_argument("-v", "--verbose", action="store_true", help="log every request")
     args = parser.parse_args()
 
@@ -324,6 +381,7 @@ def main():
     Server.verify = not args.no_verify
     Server.aborted = args.abort
     Server.api_v1 = args.api_v1
+    Server.rate = args.rate * 1024
     if Server.verify and not shutil.which("openssl"):
         sys.exit("openssl not found, install it or use --no-verify")
 
