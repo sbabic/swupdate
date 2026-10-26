@@ -96,7 +96,7 @@ config EMBEDDED_SURICATTA_LUA
 	  the one embedded Lua source code file.
 
 config EMBEDDED_SURICATTA_LUA_SOURCE
-	string "Suricatta Lua module file"
+	string "Suricatta Lua module file" if !SURICATTA_WFX && !SURICATTA_MENDER
 	depends on EMBEDDED_SURICATTA_LUA
 	default "suricatta/server_wfx.lua" if SURICATTA_WFX
 	default "suricatta/server_mender.lua" if SURICATTA_MENDER
@@ -104,6 +104,9 @@ config EMBEDDED_SURICATTA_LUA_SOURCE
 	help
 	  Path to the Suricatta Lua module source code file to
 	  be embedded into the SWUpdate binary.
+
+	  With wfx or Mender support, the module of that server is
+	  embedded and this cannot be changed.
 
 config SURICATTA_GENERAL
 	bool "General HTTP support"

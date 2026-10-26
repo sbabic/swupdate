@@ -289,6 +289,17 @@ ifneq ($(CONFIG_EMBEDDED_SURICATTA_LUA),)
 ifneq ($(CONFIG_EMBEDDED_SURICATTA_LUA_SOURCE),)
 # Strip quotes from filename
 CONFIG_EMBEDDED_SURICATTA_LUA_SOURCE := $(patsubst "%",%,$(CONFIG_EMBEDDED_SURICATTA_LUA_SOURCE))
+# The module of a server left over in .config after its support was disabled
+ifeq ($(CONFIG_SURICATTA_WFX),)
+ifeq ($(CONFIG_EMBEDDED_SURICATTA_LUA_SOURCE),suricatta/server_wfx.lua)
+$(error CONFIG_EMBEDDED_SURICATTA_LUA_SOURCE is $(CONFIG_EMBEDDED_SURICATTA_LUA_SOURCE) but CONFIG_SURICATTA_WFX is not set: enable it or set another file)
+endif
+endif
+ifeq ($(CONFIG_SURICATTA_MENDER),)
+ifeq ($(CONFIG_EMBEDDED_SURICATTA_LUA_SOURCE),suricatta/server_mender.lua)
+$(error CONFIG_EMBEDDED_SURICATTA_LUA_SOURCE is $(CONFIG_EMBEDDED_SURICATTA_LUA_SOURCE) but CONFIG_SURICATTA_MENDER is not set: enable it or set another file)
+endif
+endif
 ifeq ($(findstring /,$(word 1,$(subst /, /,$(CONFIG_EMBEDDED_SURICATTA_LUA_SOURCE)))),)
 # It's not an absolute path, assume it's relative to $(srcdir)
 ifeq ($(realpath $(srctree)/$(CONFIG_EMBEDDED_SURICATTA_LUA_SOURCE)),)
