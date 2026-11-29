@@ -841,6 +841,31 @@ The ``suricatta.server.register()`` function returns ``true``, or, in case of er
 ``nil``.
 
 
+Concurrency
+...........
+
+The registered functions are not all called from the same thread: the ``IPC``
+function runs in the thread handling the IPC requests, and the
+``CALLBACK_PROGRESS`` function runs in a thread of its own while an update is
+installed. All functions share the same Lua state, i.e., the same global
+variables, and only one of them executes Lua code at a time.
+
+A function blocked in ``suricatta.sleep()``, in a channel's ``get()`` or
+``put()``, or in ``suricatta.install()`` / ``suricatta.download()`` lets the other
+functions run meanwhile. For example, the ``IPC`` function may be called while
+the ``HAS_PENDING_ACTION`` function sleeps or the ``INSTALL_UPDATE`` function
+installs an update. Hence:
+
+* The module's state (global variables, upvalues) may have changed when one of
+  these calls returns.
+* A channel must not be used by two functions at the same time: a channel in use
+  by a blocked function must not be used or closed meanwhile. The ``IPC`` and the
+  ``CALLBACK_PROGRESS`` functions should use their own channel, if any.
+* ``suricatta.install()`` and ``suricatta.download()`` must not be called from
+  the ``IPC`` function or from the callback functions: only one update is
+  installed at a time.
+
+
 .. _suricatta.channel:
 
 `suricatta.channel`

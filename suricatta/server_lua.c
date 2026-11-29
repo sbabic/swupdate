@@ -84,6 +84,15 @@ static channel_data_t channel_data_defaults = {
 /* Global Lua state for this Suricatta Lua module implementation. */
 static lua_State *gL = NULL;
 
+/* Lua state for the IPC thread, a Lua thread of `gL`. */
+static lua_State *gL_ipc = NULL;
+
+/* Lua state for the progress offloader thread, a Lua thread of `gL`. */
+static lua_State *gL_progress = NULL;
+
+/* Global Lua state Lock for serializing access to `gL` and its Lua threads. */
+static pthread_mutex_t gL_lock = PTHREAD_MUTEX_INITIALIZER;
+
 /*
  * 'enum' to help mapping Lua functions to
  *  (1) server interface functions (include/suricatta/server.h) and
@@ -146,7 +155,6 @@ struct msgq_data_t {
 STAILQ_HEAD(messageq_head_t, msgq_data_t);
 typedef struct {
 	lua_State *L;
-	pthread_mutex_t *lua_lock;
 	pthread_t *thread_collector;
 	pthread_t *thread_offloader;
 	struct messageq_head_t progress_msgq;
@@ -459,6 +467,11 @@ static bool push_registered_lua_func(lua_State *L, function_t func)
  * The arguments as counted in the parameter 'numargs' must be pushed onto the
  * Lua stack prior to calling this function.
  *
+ * The Lua function's last return value is taken as this C function's return
+ * code and is popped from the Lua stack. Any further Lua return values are
+ * left on the stack for the caller to evaluate. Hence, callers must record
+ * the stack top *before* pushing the arguments and restore it when done.
+ *
  * @param  L        The Lua state.
  * @param  func     The Lua function to call, mapped to by the function_t enum.
  * @param  numargs  The number of arguments for the Lua function.
@@ -470,6 +483,7 @@ static int call_lua_func(lua_State *L, function_t func, int numargs)
 	static const char *const function_names[] = { SURICATTA_FUNCS };
 	#undef MAP
 
+	const int top = lua_gettop(L) - numargs;
 	if (!push_registered_lua_func(L, func)) {
 		/*
 		 * Optional (callback) function is not registered,
@@ -486,7 +500,6 @@ static int call_lua_func(lua_State *L, function_t func, int numargs)
 	 * */
 	lua_insert(L, -(numargs + 1));
 
-	int top = lua_gettop(L) - numargs - 1;
 	if (lua_pcall(L, numargs, LUA_MULTRET, 0) != LUA_OK) {
 		ERROR("Error executing Lua function %s: %s", function_names[func],
 		      lua_tostring(L, -1));
@@ -498,7 +511,13 @@ static int call_lua_func(lua_State *L, function_t func, int numargs)
 		     function_names[func]);
 		return -1;
 	}
-	int result = (int)luaL_checkinteger(L, -1);
+	if (!lua_isnumber(L, -1)) {
+		WARN("Non-integer return code from Lua function %s, assuming FAILURE.",
+		     function_names[func]);
+		lua_pop(L, 1);
+		return -1;
+	}
+	int result = (int)lua_tointeger(L, -1);
 	lua_pop(L, 1);
 	return result;
 }
@@ -533,13 +552,15 @@ static inline server_op_res_t map_lua_result(int result)
 static int register_lua_func(lua_State *L)
 {
 	luaL_checktype(L, -2, LUA_TFUNCTION);
-	function_t func = luaL_checknumber(L, -1);
-	if (func >= SURICATTA_FUNC_LAST) {
+	lua_Integer func = luaL_checkinteger(L, -1);
+	if (func < 0 || func >= SURICATTA_FUNC_LAST) {
 		ERROR("Illegal function selector given.");
-		lua_pushnil(L);
 		lua_pop(L, 2);
+		lua_pushnil(L);
 	} else {
 		lua_pop(L, 1);
+		/* Release a previously registered function, if any. */
+		luaL_unref(L, LUA_REGISTRYINDEX, func_registry[func]);
 		func_registry[func] = luaL_ref(L, LUA_REGISTRYINDEX);
 		lua_pushboolean(L, true);
 	}
@@ -776,11 +797,18 @@ static int channel_do_operation(lua_State *L, channel_method_t op)
 
 	lua_pop(L, 1);
 
-	/* Perform the operation. */
+	/*
+	 * Perform the operation. This is blocking in the Lua realm, so release
+	 * the Global Lua state Lock in order to not stall, e.g., concurrent IPC
+	 * handling and progress reporting.
+	 * Note: The channel must not be used or closed by another thread meanwhile.
+	 */
+	(void)pthread_mutex_unlock(&gL_lock);
 	server_op_res_t result = map_channel_retcode(
 	    op == CHANNEL_GET
 		? udc->channel->get(udc->channel, (void *)&channel_data)
 		: udc->channel->put(udc->channel, (void *)&channel_data));
+	(void)pthread_mutex_lock(&gL_lock);
 
 	/* Assemble result for passing back to the Lua realm. */
 	push_result(L, result);
@@ -881,10 +909,9 @@ static int lua_suricatta_get_tmpdir(lua_State *L)
  * The Lua function must have been registered as with the
  * "regular" suricatta interface functions.
  *
- * Note: The "original" suricatta Lua state is suspended here in the
- * call to suricatta.{install,download}(), so that it's safe to reuse
- * the Lua state here to check for cancellation, mutex'd with other Lua
- * callbacks.
+ * Note: This callback runs on the Lua thread having called
+ * suricatta.{install,download}(), so that it's safe to use that Lua
+ * state here to check for cancellation, mutex'd with other Lua callbacks.
  *
  * @return size * nmemb to continue downloading, != size * nmemb to cancel
  */
@@ -894,10 +921,12 @@ static size_t check_cancel_callback(char *streamdata, size_t size, size_t nmemb,
 	callback_data_t *callback_data = (callback_data_t *)channel_data->user;
 
 	if (callback_data->lua_check_cancel_func != SURICATTA_FUNC_NULL) {
-		(void)pthread_mutex_lock(callback_data->lua_lock);
+		(void)pthread_mutex_lock(&gL_lock);
+		int top = lua_gettop(callback_data->L);
 		int result = call_lua_func(callback_data->L,
 					   callback_data->lua_check_cancel_func, 0);
-		(void)pthread_mutex_unlock(callback_data->lua_lock);
+		lua_settop(callback_data->L, top);
+		(void)pthread_mutex_unlock(&gL_lock);
 		if (result == SERVER_UPDATE_CANCELED) {
 			return 0;
 		}
@@ -1074,10 +1103,9 @@ static void progress_msgq_unlock(void *lock)
 /**
  * @brief Thread offloading collected progress messages to the server.
  *
- * Note: The "original" suricatta Lua state is suspended here in the
- * call to suricatta.{install,download}(), so that it's safe to reuse
- * the Lua state to report progress to the server, mutex'd with other
- * Lua callbacks.
+ * Note: Progress is reported to the server using a dedicated
+ * Lua thread as the "original" suricatta Lua state is suspended in
+ * the call to suricatta.{install,download}().
  *
  * @see progress_collector_thread().
  *
@@ -1107,37 +1135,39 @@ static void *progress_offloader_thread(void *data)
 			    &thread_data->progress_msgq);
 			struct progress_msg *message = &qitem->entry;
 
-			(void)pthread_mutex_lock(thread_data->lua_lock);
-			lua_newtable(thread_data->L);
-			push_to_table(thread_data->L, "apiversion",  message->apiversion);
-			push_to_table(thread_data->L, "status",      message->status);
-			push_to_table(thread_data->L, "dwl_percent", message->dwl_percent);
-			push_to_table(thread_data->L, "dwl_kbytes",  message->dwl_bytes / 1024);
-			push_to_table(thread_data->L, "nsteps",      message->nsteps);
-			push_to_table(thread_data->L, "cur_step",    message->cur_step);
-			push_to_table(thread_data->L, "cur_percent", message->cur_percent);
-			push_to_table(thread_data->L, "cur_image",   (char*)message->cur_image);
-			push_to_table(thread_data->L, "hnd_name",    (char*)message->hnd_name);
-			push_to_table(thread_data->L, "source",      message->source);
-			push_to_table(thread_data->L, "info",        (char*)message->info);
+			(void)pthread_mutex_lock(&gL_lock);
+			int top = lua_gettop(gL_progress);
+			lua_newtable(gL_progress);
+			push_to_table(gL_progress, "apiversion",  message->apiversion);
+			push_to_table(gL_progress, "status",      message->status);
+			push_to_table(gL_progress, "dwl_percent", message->dwl_percent);
+			push_to_table(gL_progress, "dwl_kbytes",  message->dwl_bytes / 1024);
+			push_to_table(gL_progress, "nsteps",      message->nsteps);
+			push_to_table(gL_progress, "cur_step",    message->cur_step);
+			push_to_table(gL_progress, "cur_percent", message->cur_percent);
+			push_to_table(gL_progress, "cur_image",   (char*)message->cur_image);
+			push_to_table(gL_progress, "hnd_name",    (char*)message->hnd_name);
+			push_to_table(gL_progress, "source",      message->source);
+			push_to_table(gL_progress, "info",        (char*)message->info);
 			if (message->infolen > 0) {
-				lua_pushstring(thread_data->L, "jsoninfo");
+				lua_pushstring(gL_progress, "jsoninfo");
 				struct json_object *json_root = json_tokener_parse(
 				    message->info);
 				if (!json_root ||
-				    !json_to_table(thread_data->L, json_root)) {
-					lua_pushnil(thread_data->L);
+				    !json_to_table(gL_progress, json_root)) {
+					lua_pushnil(gL_progress);
 				}
 				if (json_root && json_object_put(json_root) != 1) {
 					ERROR("Progress JSON object should be freed but was not.");
 				}
-				lua_settable(thread_data->L, -3);
+				lua_settable(gL_progress, -3);
 			}
 			STAILQ_REMOVE_HEAD(&thread_data->progress_msgq, entries);
 			free(qitem);
 			(void)pthread_mutex_unlock(thread_data->progress_msgq_lock);
-			(void)call_lua_func(thread_data->L, SURICATTA_FUNC_CALLBACK_PROGRESS, 1);
-			(void)pthread_mutex_unlock(thread_data->lua_lock);
+			(void)call_lua_func(gL_progress, SURICATTA_FUNC_CALLBACK_PROGRESS, 1);
+			lua_settop(gL_progress, top);
+			(void)pthread_mutex_unlock(&gL_lock);
 			(void)pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);
 
 			if (thread_data->drain_progress_msgq == false) {
@@ -1314,15 +1344,6 @@ static void do_install(lua_State *L, int fdout)
 	}
 #endif
 
-	/* Global Lua state lock to synchronize the Lua callbacks functions. */
-	pthread_mutex_t _lua_lock;
-	if (pthread_mutex_init(&_lua_lock, NULL)) {
-		ERROR("Error creating Lua state mutex.");
-		lua_pop(L, 1);
-		goto error;
-	}
-	callback_data.lua_lock = &_lua_lock;
-
 	/* Setup Lua callback function to call in check_cancel_callback(). */
 	channel_data.dwlwrdata = check_cancel_callback;
 	callback_data.lua_check_cancel_func = SURICATTA_FUNC_NULL;
@@ -1345,26 +1366,33 @@ static void do_install(lua_State *L, int fdout)
 		/* Initialize progress messages (tail) queue synchronization mutex. */
 		if (pthread_mutex_init(&_progress_msgq_lock, NULL)) {
 			ERROR("Error creating progress message queue mutex.");
-			lua_pop(L, 1);
 			goto error;
 		}
 		callback_data.progress_msgq_lock = &_progress_msgq_lock;
 		if (pthread_cond_init(&_progress_msgq_cond, NULL)) {
 			ERROR("Error creating progress message queue condition.");
-			lua_pop(L, 1);
 			goto error;
 		}
 		callback_data.progress_msgq_cond = &_progress_msgq_cond;
 
 		/* Spawn threads handling progress notification to server. */
-		if ((pthread_create(&_thread_progress_collector, NULL,
-				    progress_collector_thread,
-				    &callback_data) != 0) ||
-		    (pthread_create(&_thread_progress_offloader, NULL,
-				    progress_offloader_thread,
-				    &callback_data) != 0)) {
+		if (pthread_create(&_thread_progress_collector, NULL,
+				   progress_collector_thread,
+				   &callback_data) != 0) {
 			ERROR("Error starting progress message handling threads.");
-			lua_pop(L, 1);
+			goto error;
+		}
+		if (pthread_create(&_thread_progress_offloader, NULL,
+				   progress_offloader_thread,
+				   &callback_data) != 0) {
+			ERROR("Error starting progress message handling threads.");
+			join_progress_threads(&_thread_progress_collector, "progress_collector");
+			while (!STAILQ_EMPTY(&callback_data.progress_msgq)) {
+				struct msgq_data_t *entry = STAILQ_FIRST(
+				    &callback_data.progress_msgq);
+				STAILQ_REMOVE_HEAD(&callback_data.progress_msgq, entries);
+				free(entry);
+			}
 			goto error;
 		}
 		callback_data.thread_collector = &_thread_progress_collector;
@@ -1376,7 +1404,12 @@ static void do_install(lua_State *L, int fdout)
 	LIST_INIT(&received_headers);
 	channel_data.received_headers = &received_headers;
 
-	/* Perform the operation.... */
+	/*
+	 * As being blocked in the Lua realm, release the Global Lua state Lock
+	 * so that the progress offloader thread, the channel's cancel callback,
+	 * and the IPC thread can run.
+	 */
+	(void)pthread_mutex_unlock(&gL_lock);
 	server_op_res_t result = map_channel_retcode(
 	    udc->channel->get_file(udc->channel, (void *)&channel_data));
 #ifdef CONFIG_MENDER_ARTIFACT
@@ -1411,6 +1444,11 @@ static void do_install(lua_State *L, int fdout)
 			free(entry);
 		}
 	}
+	/*
+	 * Re-acquire the Global Lua state Lock only after the progress threads
+	 * have been joined.
+	 */
+	(void)pthread_mutex_lock(&gL_lock);
 
 	if (result == SERVER_OK) {
 		result = iresult == FAILURE ? SERVER_EERR : SERVER_OK;
@@ -1470,11 +1508,6 @@ done:
 	if (callback_data.progress_msgq_lock) {
 		if (pthread_mutex_destroy(callback_data.progress_msgq_lock) != 0) {
 			ERROR("Mutex deallocation for progress message queue failed!");
-		}
-	}
-	if (callback_data.lua_lock) {
-		if (pthread_mutex_destroy(callback_data.lua_lock) != 0) {
-			ERROR("Mutex deallocation for Lua state failed!");
 		}
 	}
 }
@@ -1860,7 +1893,15 @@ static int lua_pstate_save(lua_State *L)
  */
 static int lua_suricatta_sleep(lua_State *L)
 {
-	(void)sleep((unsigned int)luaL_checkinteger(L, -1));
+	unsigned int seconds = (unsigned int)luaL_checkinteger(L, -1);
+	/*
+	 * This is blocking in the Lua realm while sleeping. Hence, release
+	 * (and after sleeping re-acquire) the Global Lua state Lock to allow,
+	 * e.g., concurrent IPC handling.
+	 */
+	(void)pthread_mutex_unlock(&gL_lock);
+	(void)sleep(seconds);
+	(void)pthread_mutex_lock(&gL_lock);
 	return 0;
 }
 
@@ -2072,6 +2113,8 @@ static void suricatta_lua_destroy(void)
 		luaL_unref(gL, LUA_REGISTRYINDEX, func_registry[i]);
 		func_registry[i] = SURICATTA_FUNC_NULL;
 	}
+	gL_ipc = NULL;
+	gL_progress = NULL;
 	lua_close(gL);
 	gL = NULL;
 }
@@ -2123,6 +2166,17 @@ static server_op_res_t suricatta_lua_create(void)
 		ERROR("Unable to register Suricatta Lua module.");
 		return SERVER_EINIT;
 	}
+	/*
+	 * Dedicated Lua threads for concurrent IPC and progress offloading.
+	 * `gL_ipc`'s lifetime is bound to `gL`. As installations are sequential,
+	 * `gL_progress` is also global and its lifetime bound to `gL`.
+	 * Both are anchored in the Lua registry so they're garbage collected
+	 * by `lua_close()` in `suricatta_lua_destroy()`, but not before that.
+	 */
+	gL_ipc = lua_newthread(gL);
+	(void)luaL_ref(gL, LUA_REGISTRYINDEX);
+	gL_progress = lua_newthread(gL);
+	(void)luaL_ref(gL, LUA_REGISTRYINDEX);
 	luaL_openlibs(gL);
 	luaL_requiref(gL, "suricatta", suricatta_lua_module, true);
 	lua_pop(gL, 1);
@@ -2225,14 +2279,14 @@ static int config_section_to_table(void *setting, void *data)
 
 
 /**
- * @brief Start the Suricatta Lua module.
+ * @brief Helper actually starting the Suricatta Lua module.
  *
  * @param  fname  The configuration file to read additional configuration from.
  * @param  argc   The number of arguments.
  * @param  argv   The array of arguments.
  * @return SERVER_OK, or, in case of errors, SERVER_EINIT or SERVER_EERR.
  */
-static server_op_res_t server_start(const char *fname, int argc, char *argv[])
+static server_op_res_t do_server_start(const char *fname, int argc, char *argv[])
 {
 	if (suricatta_lua_create() != SERVER_OK) {
 		suricatta_lua_destroy();
@@ -2243,6 +2297,8 @@ static server_op_res_t server_start(const char *fname, int argc, char *argv[])
 		suricatta_lua_destroy();
 		return SERVER_EINIT;
 	}
+
+	const int top = lua_gettop(gL);
 
 	/* Prepare argument Table #1: Channel default options. */
 	channel_push_options(gL, &channel_data_defaults);
@@ -2271,7 +2327,29 @@ static server_op_res_t server_start(const char *fname, int argc, char *argv[])
 		}
 		swupdate_cfg_destroy(&handle);
 	}
-	return map_lua_result(call_lua_func(gL, SURICATTA_FUNC_SERVER_START, 3));
+	server_op_res_t result = map_lua_result(
+	    call_lua_func(gL, SURICATTA_FUNC_SERVER_START, 3));
+	lua_settop(gL, top);
+	return result;
+}
+
+
+/**
+ * @brief Start the Suricatta Lua module.
+ *
+ * Note: Calls `do_server_start()` to do the actual work holding `gL_lock`.
+ *
+ * @param  fname  The configuration file to read additional configuration from.
+ * @param  argc   The number of arguments.
+ * @param  argv   The array of arguments.
+ * @return SERVER_OK, or, in case of errors, SERVER_EINIT or SERVER_EERR.
+ */
+static server_op_res_t server_start(const char *fname, int argc, char *argv[])
+{
+	(void)pthread_mutex_lock(&gL_lock);
+	server_op_res_t result = do_server_start(fname, argc, argv);
+	(void)pthread_mutex_unlock(&gL_lock);
+	return result;
 }
 
 
@@ -2282,9 +2360,11 @@ static server_op_res_t server_start(const char *fname, int argc, char *argv[])
  */
 static server_op_res_t server_stop(void)
 {
+	(void)pthread_mutex_lock(&gL_lock);
 	server_op_res_t result = map_lua_result(
 	    call_lua_func(gL, SURICATTA_FUNC_SERVER_STOP, 0));
 	suricatta_lua_destroy();
+	(void)pthread_mutex_unlock(&gL_lock);
 	return result;
 }
 
@@ -2294,15 +2374,18 @@ static server_op_res_t server_stop(void)
  */
 static void server_print_help(void)
 {
+	(void)pthread_mutex_lock(&gL_lock);
 	if (suricatta_lua_create() != SERVER_OK) {
 		fprintf(stderr, "Error loading Suricatta Lua module.\n");
 		suricatta_lua_destroy();
+		(void)pthread_mutex_unlock(&gL_lock);
 		return;
 	}
 	channel_push_options(gL, &channel_data_defaults);
 	push_to_table(gL, "polldelay", CHANNEL_DEFAULT_POLLING_INTERVAL);
 	(void)call_lua_func(gL, SURICATTA_FUNC_PRINT_HELP, 1);
 	suricatta_lua_destroy();
+	(void)pthread_mutex_unlock(&gL_lock);
 }
 
 
@@ -2317,7 +2400,11 @@ static void server_print_help(void)
  */
 static unsigned int server_get_polling_interval(void)
 {
+	(void)pthread_mutex_lock(&gL_lock);
+	int top = lua_gettop(gL);
 	int result = call_lua_func(gL, SURICATTA_FUNC_GET_POLLING_INTERVAL, 0);
+	lua_settop(gL, top);
+	(void)pthread_mutex_unlock(&gL_lock);
 	return result >= 0 ? (unsigned int)result : CHANNEL_DEFAULT_POLLING_INTERVAL;
 }
 
@@ -2332,17 +2419,20 @@ static unsigned int server_get_polling_interval(void)
  */
 static server_op_res_t server_has_pending_action(int *action_id)
 {
+	(void)pthread_mutex_lock(&gL_lock);
+	int top = lua_gettop(gL);
 	lua_pushinteger(gL, *action_id);
 	server_op_res_t result = map_lua_result(
 	    call_lua_func(gL, SURICATTA_FUNC_HAS_PENDING_ACTION, 1));
-	if ((lua_gettop(gL) > 0) && (lua_isnumber(gL, -1))) {
+	if ((lua_gettop(gL) > top) && (lua_isnumber(gL, -1))) {
 		/*
 		 * The Lua function may return action_id only in the non-error case,
 		 * so don't strictly require it to be returned.
 		 */
 		*action_id = (int)lua_tointeger(gL, -1);
-		lua_pop(gL, 1);
 	}
+	lua_settop(gL, top);
+	(void)pthread_mutex_unlock(&gL_lock);
 	return result;
 }
 
@@ -2354,7 +2444,13 @@ static server_op_res_t server_has_pending_action(int *action_id)
  */
 static server_op_res_t server_install_update(void)
 {
-	return map_lua_result(call_lua_func(gL, SURICATTA_FUNC_INSTALL_UPDATE, 0));
+	(void)pthread_mutex_lock(&gL_lock);
+	int top = lua_gettop(gL);
+	server_op_res_t result = map_lua_result(
+		call_lua_func(gL, SURICATTA_FUNC_INSTALL_UPDATE, 0));
+	lua_settop(gL, top);
+	(void)pthread_mutex_unlock(&gL_lock);
+	return result;
 }
 
 
@@ -2365,62 +2461,98 @@ static server_op_res_t server_install_update(void)
  */
 static server_op_res_t server_send_target_data(void)
 {
-	return map_lua_result(call_lua_func(gL, SURICATTA_FUNC_SEND_TARGET_DATA, 0));
+	(void)pthread_mutex_lock(&gL_lock);
+	int top = lua_gettop(gL);
+	server_op_res_t result = map_lua_result(
+		call_lua_func(gL, SURICATTA_FUNC_SEND_TARGET_DATA, 0));
+	lua_settop(gL, top);
+	(void)pthread_mutex_unlock(&gL_lock);
+	return result;
+}
+
+
+/**
+ * @brief Helper actually handling IPC message sent to Suricatta Lua module.
+ *
+ * @param  msg  IPC message.
+ * @return SERVER_OK or, in case of errors, any other from server_op_res_t.
+ */
+static server_op_res_t do_server_ipc(ipc_message *msg)
+{
+	if (!gL || !gL_ipc) {
+		/*
+		 * If the Suricatta Lua module has not been started or was shut
+		 * down, NACK the IPC request. This may happen as the IPC thread
+		 * is not synchronized to starting / stopping the Suricatta Lua
+		 * module.
+		 */
+		msg->type = NACK;
+		msg->data.procmsg.len = 0;
+		return SERVER_EINIT;
+	}
+	lua_State *L = gL_ipc;
+	int top = lua_gettop(L);
+	lua_newtable(L);
+	push_to_table(L, "magic",      msg->magic);
+	push_to_table(L, "cmd",        msg->data.procmsg.cmd);
+	lua_pushstring(L, "commands");
+	lua_newtable(L);
+	push_to_table(L, "CONFIG",     CMD_CONFIG);
+	push_to_table(L, "ACTIVATION", CMD_ACTIVATION);
+	push_to_table(L, "GET_STATUS", CMD_GET_STATUS);
+	/* CMD_ENABLE is handled directly in suricatta/suricatta.c */
+	lua_settable(L, -3);
+	/* len and buf come from an IPC client */
+	if (msg->data.procmsg.len >= sizeof(msg->data.procmsg.buf))
+		msg->data.procmsg.len = sizeof(msg->data.procmsg.buf) - 1;
+	msg->data.procmsg.buf[msg->data.procmsg.len] = '\0';
+	lua_pushstring(L, "msg");
+	lua_pushlstring(L, (char *)msg->data.procmsg.buf, msg->data.procmsg.len);
+	lua_settable(L, -3);
+	if (msg->data.procmsg.len > 0) {
+		lua_pushstring(L, "json");
+		struct json_object *json_root = json_tokener_parse(msg->data.procmsg.buf);
+		if (!json_root || !json_to_table(L, json_root)) {
+			ERROR("Error parsing JSON IPC string: %s\n", msg->data.procmsg.buf);
+			lua_pushnil(L);
+		}
+		lua_settable(L, -3);
+		if (json_root && json_object_put(json_root) != 1) {
+			ERROR("JSON object should be freed but was not.");
+		}
+	}
+	server_op_res_t result = map_lua_result(call_lua_func(L, SURICATTA_FUNC_IPC, 1));
+	msg->type = result == SERVER_OK ? ACK : NACK;
+	msg->data.procmsg.len = 0;
+	if (lua_gettop(L) > top && lua_isstring(L, -1)) {
+		/*
+		 * Dancing here to not fail on alignment-sensitive architectures as
+		 * *size_t has a different alignment requirement than *unsigned int.
+		 */
+		size_t len;
+		(void)strncpy(msg->data.procmsg.buf, lua_tolstring(L, -1, &len),
+			      sizeof(msg->data.procmsg.buf) - 1);
+		msg->data.procmsg.buf[sizeof(msg->data.procmsg.buf)-1] = '\0';
+		msg->data.procmsg.len = (unsigned int)min(len, sizeof(msg->data.procmsg.buf) - 1);
+	}
+	lua_settop(L, top);
+	return result;
 }
 
 
 /**
  * @brief Handle IPC message sent to Suricatta Lua module.
  *
+ * Note: Calls `do_server_ipc()` to do the actual work holding `gL_lock`.
+ *
  * @param  msg  IPC message.
  * @return SERVER_OK or, in case of errors, any other from server_op_res_t.
  */
 static server_op_res_t server_ipc(ipc_message *msg)
 {
-	lua_newtable(gL);
-	push_to_table(gL, "magic",      msg->magic);
-	push_to_table(gL, "cmd",        msg->data.procmsg.cmd);
-	lua_pushstring(gL, "commands");
-	lua_newtable(gL);
-	push_to_table(gL, "CONFIG",     CMD_CONFIG);
-	push_to_table(gL, "ACTIVATION", CMD_ACTIVATION);
-	push_to_table(gL, "GET_STATUS", CMD_GET_STATUS);
-	/* CMD_ENABLE is handled directly in suricatta/suricatta.c */
-	lua_settable(gL, -3);
-	/* len and buf come from an IPC client */
-	if (msg->data.procmsg.len >= sizeof(msg->data.procmsg.buf))
-		msg->data.procmsg.len = sizeof(msg->data.procmsg.buf) - 1;
-	msg->data.procmsg.buf[msg->data.procmsg.len] = '\0';
-	lua_pushstring(gL, "msg");
-	lua_pushlstring(gL, (char *)msg->data.procmsg.buf, msg->data.procmsg.len);
-	lua_settable(gL, -3);
-	if (msg->data.procmsg.len > 0) {
-		lua_pushstring(gL, "json");
-		struct json_object *json_root = json_tokener_parse(msg->data.procmsg.buf);
-		if (!json_root || !json_to_table(gL, json_root)) {
-			ERROR("Error parsing JSON IPC string: %s\n", msg->data.procmsg.buf);
-			lua_pushnil(gL);
-		}
-		lua_settable(gL, -3);
-		if (json_root && json_object_put(json_root) != 1) {
-			ERROR("JSON object should be freed but was not.");
-		}
-	}
-	server_op_res_t result = map_lua_result(call_lua_func(gL, SURICATTA_FUNC_IPC, 1));
-	msg->type = result == SERVER_OK ? ACK : NACK;
-	msg->data.procmsg.len = 0;
-	if (lua_isstring(gL, -1)) {
-		/*
-		 * Dancing here to not fail on alignment-sensitive architectures as
-		 * *size_t has a different alignment requirement than *unsigned int.
-		 */
-		size_t len;
-		(void)strncpy(msg->data.procmsg.buf, lua_tolstring(gL, -1, &len),
-			      sizeof(msg->data.procmsg.buf) - 1);
-		msg->data.procmsg.buf[sizeof(msg->data.procmsg.buf)-1] = '\0';
-		msg->data.procmsg.len = (unsigned int)min(len, sizeof(msg->data.procmsg.buf) - 1);
-		lua_pop(gL, 1);
-	}
+	(void)pthread_mutex_lock(&gL_lock);
+	server_op_res_t result = do_server_ipc(msg);
+	(void)pthread_mutex_unlock(&gL_lock);
 	return result;
 }
 
