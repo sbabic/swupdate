@@ -914,9 +914,9 @@ swap may still have been running when ``boot-timeout-ms`` expired):
 
 - the new image runs in test mode: the microcontroller is reset, MCUboot
   reverts to the previous image. The handler then waits up to
-  ``boot-timeout-ms`` for the previous image. If the application confirmed the
-  new image just before the reset, there is nothing to revert: the update is
-  complete and the handler returns success.
+  ``boot-timeout-ms`` for the previous image: the revert takes as long as the
+  swap. If the application confirmed the new image just before the reset, there
+  is nothing to revert: the update is complete and the handler returns success.
 - the new image runs and is already confirmed: it cannot be reverted, the
   update is complete and the handler returns success.
 - the new image is still pending in the secondary slot (the microcontroller was
@@ -929,6 +929,10 @@ swap may still have been running when ``boot-timeout-ms`` expired):
 The secondary slot is erased only if it holds the new image: after a swap, it
 holds the previous image, needed to revert. If the microcontroller does not
 answer at all, nothing is done, and an error is logged.
+
+A timeout while waiting for the new image or its confirmation is logged as a
+warning: the error (and the failure notification) is reported only once the
+state is read again and the update really failed.
 
 Microcontroller setup
 .....................
@@ -993,7 +997,8 @@ properties. An invalid value makes the update fail.
    |                    |             | which the secondary slot is erased              |
    +--------------------+-------------+-------------------------------------------------+
    | boot-timeout-ms    | 120000      | Time allowed for the reset, the swap done by    |
-   |                    |             | MCUboot and the boot of the new image           |
+   |                    |             | MCUboot and the boot of the new image; also     |
+   |                    |             | used for the revert on error                    |
    +--------------------+-------------+-------------------------------------------------+
    | confirm-timeout-ms | 30000       | Time allowed to the application to confirm the  |
    |                    |             | image (``confirm = "mcu"``)                     |

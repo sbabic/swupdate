@@ -668,8 +668,8 @@ static int wait_new_image_active(struct mcumgr *m, const uint8_t *hash,
 				DEBUG("Previous image still running, waiting "
 				      "for the reset");
 			} else {
-				ERROR("MCU booted, but new image is not active "
-				      "(MCUboot rejected or reverted it)");
+				WARN("MCU booted, but new image is not active "
+				     "(MCUboot rejected or reverted it)");
 				return -EFAULT;
 			}
 		} else if (ret != -ETIMEDOUT && ret != -EIO) {
@@ -678,7 +678,7 @@ static int wait_new_image_active(struct mcumgr *m, const uint8_t *hash,
 		/* MCU not reset yet, swapping or booting: retry */
 		usleep(POLL_INTERVAL_MS * 1000);
 	}
-	ERROR("New image not running after %u ms", m->boot_timeout_ms);
+	WARN("New image not running after %u ms", m->boot_timeout_ms);
 	return -ETIMEDOUT;
 }
 
@@ -696,7 +696,8 @@ static int wait_mcu_confirm(struct mcumgr *m, struct slot_state slots[2])
 			return 0;
 		usleep(POLL_INTERVAL_MS * 1000);
 	}
-	ERROR("MCU application did not confirm the new image");
+	WARN("MCU application did not confirm the new image in %u ms",
+	     m->confirm_timeout_ms);
 	return -ETIMEDOUT;
 }
 
@@ -729,22 +730,28 @@ static int rollback(struct mcumgr *m, const uint8_t *hash, size_t hashlen,
 			}
 			if (slots[0].active &&
 			    !same_hash(&slots[0], hash, hashlen)) {
-				INFO("mcumgr: MCU rolled back to the previous "
-				     "image");
+				ERROR("mcumgr: update failed, MCU rolled back to "
+				      "the previous image");
 				return err;
 			}
 			/* new image in test mode: not reset yet */
 		}
 		usleep(POLL_INTERVAL_MS * 1000);
 	}
-	ERROR("mcumgr: rollback not seen after %u ms", m->boot_timeout_ms);
+	ERROR("mcumgr: update failed, rollback not seen after %u ms: the "
+	      "revert takes as long as the swap, boot-timeout-ms may be too "
+	      "short", m->boot_timeout_ms);
 	return err;
 }
 
 /*
- * Error after the image was marked for test. The last answer received may
- * be outdated (for example, the swap was still running when the boot
- * timeout expired), so read the state again, and decide on this answer:
+ * Error after the image was marked for test. The functions waiting for the
+ * MCU only log a warning on timeout: the error is logged here, once the
+ * outcome is known, as ERROR() sends a failure notification.
+ *
+ * The last answer received may be outdated (for example, the swap was
+ * still running when the boot timeout expired), so read the state again,
+ * and decide on this answer:
  *
  * - new image running in test mode: reset, MCUboot reverts (rollback())
  * - new image running and confirmed: the update is complete, return 0
@@ -766,8 +773,9 @@ static int recover(struct mcumgr *m, const uint8_t *hash, size_t hashlen,
 	if (img_state_read(m, m->timeout_ms, m->retries, slots)) {
 		if (running)	/* new image seen in test mode: revert anyway */
 			return rollback(m, hash, hashlen, err);
-		ERROR("mcumgr: MCU does not answer, state unknown: if the new "
-		      "image is pending, the MCU will test it at its next reset");
+		ERROR("mcumgr: update failed, MCU does not answer, state "
+		      "unknown: if the new image is pending, the MCU will test "
+		      "it at its next reset");
 		return err;
 	}
 
@@ -782,14 +790,15 @@ static int recover(struct mcumgr *m, const uint8_t *hash, size_t hashlen,
 
 	if (same_hash(&slots[1], hash, hashlen) && slots[1].pending) {
 		if (img_erase_secondary(m) == 0)
-			WARN("mcumgr: pending image erased");
+			ERROR("mcumgr: update failed, pending image erased");
 		else
-			ERROR("mcumgr: cannot cancel the pending image: the "
-			      "MCU will test it at its next reset");
+			ERROR("mcumgr: update failed, cannot cancel the "
+			      "pending image: the MCU will test it at its next "
+			      "reset");
 		return err;
 	}
 
-	INFO("mcumgr: previous image running, new image not pending");
+	ERROR("mcumgr: update failed, previous image running");
 	return err;
 }
 
