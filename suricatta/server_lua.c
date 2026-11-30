@@ -2305,7 +2305,7 @@ static server_op_res_t do_server_start(const char *fname, int argc, char *argv[]
 
 	/* Prepare argument Table #2: Command line options. */
 	lua_newtable(gL);
-	for (char **pargv = argv + 1; *pargv != argv[argc]; pargv++) {
+	for (char **pargv = argv + 1; pargv < argv + argc; pargv++) {
 		lua_pushstring(gL, *pargv);
 		lua_rawseti(gL, -2, (int)lua_rawlen(gL, -2) + 1);
 	}
