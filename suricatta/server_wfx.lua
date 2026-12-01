@@ -247,16 +247,19 @@ end
 --- @return ...                              # Return values of `callback(...)`
 function M.utils.do_retry(times, pause, callback, ...)
     local ret = {}
-    times, pause = times or 1, pause or 1
+    pause = pause or 1
+    times = math.max(times or 1, 1)
     for try = 1, times do
         ret = table.pack(callback(...))
         if ret[1] == true then
             return table.unpack(ret, 1, ret.n)
         end
-        suricatta.notify.warn("Retry attempt %d/%d failed, sleeping %s seconds.", try, times, pause)
-        suricatta.sleep(pause)
+        if try < times then
+            suricatta.notify.warn("Retry attempt %d/%s failed, sleeping %s seconds.", try, tostring(times), pause)
+            suricatta.sleep(pause)
+        end
     end
-    suricatta.notify.error("All %d retry attempts failed.", times)
+    suricatta.notify.error("All %s retry attempts failed.", tostring(times))
     return table.unpack(ret, 1, ret.n)
 end
 
