@@ -365,7 +365,7 @@ static void process_notifier (RECOVERY_STATUS status, int event, int level, cons
  */
 static void progress_notifier (RECOVERY_STATUS status, int event, int level, const char *msg)
 {
-	int dwl_percent = 0;
+	unsigned int dwl_percent = 0;
 	unsigned long long dwl_bytes = 0;
 	(void)level;
 
@@ -378,7 +378,7 @@ static void progress_notifier (RECOVERY_STATUS status, int event, int level, con
 	       return;
 
 	if (event == RECOVERY_DWL &&
-	    (sscanf(msg, "%d-%llu", &dwl_percent, &dwl_bytes) == 2)) {
+	    (sscanf(msg, "%u-%llu", &dwl_percent, &dwl_bytes) == 2)) {
 	       swupdate_download_update(dwl_percent, dwl_bytes);
 	       return;
 	}

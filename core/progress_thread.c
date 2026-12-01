@@ -217,10 +217,6 @@ static void send_progress_msg(void)
 
 static void _swupdate_download_update(unsigned int perc, unsigned long long totalbytes)
 {
-	/*
-	 * TODO: totalbytes should be forwarded correctly
-	 * after adding it to the progress message
-	 */
 	struct swupdate_progress *pprog = &progress;
 	pthread_mutex_lock(&pprog->lock);
 	if (perc != pprog->msg.dwl_percent) {
@@ -292,7 +288,7 @@ void swupdate_download_update(unsigned int perc, unsigned long long totalbytes)
 		 * and decode them in the notifier, in this case
 		 * the progress_notifier
 		 */
-		snprintf(info, sizeof(info) - 1, "%d-%llu", perc, totalbytes);
+		snprintf(info, sizeof(info) - 1, "%u-%llu", perc, totalbytes);
 		notify(PROGRESS, RECOVERY_DWL, TRACELEVEL, info);
 		return;
 	}
