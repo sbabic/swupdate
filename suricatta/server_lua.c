@@ -15,6 +15,7 @@
 #include <pthread.h>
 #include <sys/stat.h>
 #include <errno.h>
+#include <limits.h>
 
 #include <lua.h>
 #include <lauxlib.h>
@@ -1716,6 +1717,90 @@ failure:
 }
 
 /**
+ * @brief Escape a String to proper JSON.
+ *
+ * The result is the JSON string content, i.e., without the enclosing double
+ * quotes, so that it can be embedded into JSON text being assembled.
+ *
+ * @param  [Lua] String to escape to proper JSON.
+ * @return [Lua] Escaped JSON string, or nil on error
+ */
+static int lua_json_escape(lua_State *L)
+{
+	size_t input_len = 0;
+	const char *input = lua_tolstring(L, 1, &input_len);
+	if (!input || input_len >= INT_MAX) {
+		lua_pushnil(L);
+		return 1;
+	}
+
+	json_object *jobj = json_object_new_string_len(input, (int)input_len);
+	if (!jobj) {
+		lua_pushnil(L);
+		return 1;
+	}
+
+	const char *estr = json_object_to_json_string_ext(jobj,
+							  JSON_C_TO_STRING_PLAIN |
+							  JSON_C_TO_STRING_NOSLASHESCAPE);
+	if (!estr) {
+		json_object_put(jobj);
+		lua_pushnil(L);
+		return 1;
+	}
+
+	size_t len = strlen(estr);
+	if (len >= 2 && estr[0] == '"' && estr[len - 1] == '"') {
+		lua_pushlstring(L, estr + 1, len - 2);
+	} else {
+		lua_pushstring(L, estr);
+	}
+	json_object_put(jobj);
+	return 1;
+}
+
+/**
+ * @brief Validate whether a String is proper JSON.
+ *
+ * Data other than JSON whitespace (RFC 8259, Section 2) trailing a
+ * complete JSON value, e.g., `{ "a": 1 } junk`, renders the input invalid.
+ *
+ * @param  [Lua] String to validate.
+ * @return [Lua] True if the input is valid JSON, false otherwise.
+ */
+static int lua_json_validate(lua_State *L)
+{
+	size_t input_len = 0;
+	const char *input = lua_tolstring(L, 1, &input_len);
+	if (!input || input_len >= INT_MAX) {
+		lua_pushboolean(L, false);
+		return 1;
+	}
+
+	struct json_tokener *tokener = json_tokener_new();
+	if (!tokener) {
+		lua_pushboolean(L, false);
+		return 1;
+	}
+	json_object *jobj = json_tokener_parse_ex(tokener, input, (int)input_len + 1);
+	enum json_tokener_error jerr = json_tokener_get_error(tokener);
+	size_t parse_end = json_tokener_get_parse_end(tokener);
+	json_tokener_free(tokener);
+	json_object_put(jobj);
+
+	/*
+	 * json-c stops right after a complete JSON value, explicitly skip valid
+	 * trailing JSON whitespace, if any.
+	 */
+	while (parse_end < input_len &&
+	       (input[parse_end] == ' ' || input[parse_end] == '\t' ||
+		input[parse_end] == '\n' || input[parse_end] == '\r'))
+		parse_end++;
+	lua_pushboolean(L, jerr == json_tokener_success && parse_end >= input_len);
+	return 1;
+}
+
+/**
  * @brief Test whether a bootloader is currently set.
  *
  * @param  [Lua] Name of bootloader to test for being currently set.
@@ -1941,6 +2026,11 @@ static int suricatta_lua_module(lua_State *L)
 	#undef MAP
 	lua_settable(L, -3);
 
+	luaL_Reg lua_funcs_json[] = {
+		{ "escape",   lua_json_escape   },
+		{ "validate", lua_json_validate },
+		{ NULL, NULL }
+	};
 	luaL_Reg lua_funcs_bootloader[] = {
 		{ "is",  lua_bootloader_is  },
 		{ "get", lua_bootloader_get },
@@ -1953,6 +2043,10 @@ static int suricatta_lua_module(lua_State *L)
 		{ "apply", lua_bootloader_env_apply },
 		{ NULL, NULL }
 	};
+	lua_pushstring(L, "json");
+	lua_newtable(L);
+	luaL_setfuncs(L, lua_funcs_json, 0);
+	lua_settable(L, -3);
 	lua_pushstring(L, "bootloader");
 	lua_newtable(L);
 	luaL_setfuncs(L, lua_funcs_bootloader, 0);

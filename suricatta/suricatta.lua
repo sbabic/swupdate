@@ -66,6 +66,32 @@ suricatta.notify = {
 }
 
 
+--- JSON helpers.
+--
+--- @class suricatta.json
+suricatta.json = {}
+
+--- Escape a string to proper JSON.
+--
+-- Returns the string's content escaped as a JSON string literal, *without*
+-- the enclosing double quotes, so that it can be embedded into JSON text, e.g.,
+-- `('{ "message": "%s" }'):format(suricatta.json.escape(msg))`.
+-- Note that `input` is always treated as plain string, even if it already is JSON.
+--
+--- @param  input  string   String to escape to proper JSON
+--- @return string | nil    # Escaped JSON string, or nil on error
+suricatta.json.escape = function(input) end
+
+--- Validate whether a string is proper JSON.
+--
+-- *Note*: Data other than whitespace trailing a proper JSON value,
+-- e.g. `{ "a": 1 } junk`, renders `input` invalid.
+--
+--- @param  input  string   String to validate
+--- @return boolean         # True if `input` is valid JSON, false otherwise
+suricatta.json.validate = function(input) end
+
+
 --- SWUpdate's bootloader interface as in `include/bootloader.h`.
 --
 --- @class suricatta.bootloader

@@ -216,7 +216,7 @@ There are only a few libraries strictly required to compile SWUpdate:
 - ``zlib`` (https://www.zlib.net)
 - ``libubootenv`` for U-Boot environment support
   (https://github.com/sbabic/libubootenv)
-- ``json-c`` for parsing JSON
+- ``json-c`` (0.15 or later) for parsing JSON
   (https://github.com/json-c/json-c)
 
 Further library dependencies may be required when activating more

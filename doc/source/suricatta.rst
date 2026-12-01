@@ -989,8 +989,24 @@ The function ``suricatta.bootloader.env.apply(filename)`` applies
 all key=value lines of a local file ``filename`` to the currently selected
 bootloader's environment.
 
+`suricatta.json`
+................
+
+The ``suricatta.json`` table provides JSON helper functions to suricatta Lua modules.
+
+The function ``suricatta.json.escape(input)`` escapes the string ``input`` to proper
+JSON and returns it. ``input`` is always treated as plain string, even if it already
+is JSON. The result is the content of the JSON string literal *without* the enclosing
+double quotes, so that it can be embedded into JSON text being assembled, e.g.,
+``('{ "message": "%s" }'):format(suricatta.json.escape(message))``.
+In case of error, ``nil`` is returned.
+
+The function ``suricatta.json.validate(input)`` checks whether the string ``input``
+is proper JSON and returns a boolean. Note that a valid JSON value having trailing
+data other than whitespace, e.g. ``{ "a": 1 } junk``, is treated as invalid.
+
 .. _suricatta.lua.specification:
-   
+
 Lua Suricatta Interface Specification
 .....................................
 
