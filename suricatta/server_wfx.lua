@@ -312,7 +312,7 @@ end
 --- @return boolean         # `true` if `data` satisfies schema, `false` otherwise
 function M.utils.validate_json_schema(data, schema, path)
     local function check_types(def, k, v, p)
-        if not def[k] then
+        if def[k] == nil then
             if v.optional == true then
                 if type(v.type) == "string" then
                     def[k] = "<unknown>"
