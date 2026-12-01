@@ -215,7 +215,7 @@ end
 --- @param  tbl  table  Table to test for emptiness
 --- @return boolean     # `true` if empty, `false` if not
 function M.utils.table.is_empty(tbl)
-    return not next(tbl)
+    return not next(tbl or {})
 end
 
 --- ASCII-clean and trim a String.
@@ -726,9 +726,9 @@ function M.job.status:send(chan, retry)
         }
         if not res then
             suricatta.notify.error(
-                "Cannot transition to state '%s': HTTP Error %d.",
+                "Cannot transition to state '%s': HTTP Error %s.",
                 self.state,
-                data.http_response_code
+                tostring((data or {}).http_response_code)
             )
             return false
         end
@@ -1144,7 +1144,7 @@ function M.job.definition:update(chan)
             url = ("%s/jobs/%s/definition"):format(chan.options.url, self.meta.id),
         }
         if not res then
-            suricatta.notify.warn("Got HTTP error code %d from server.", data.http_response_code)
+            suricatta.notify.warn("Got HTTP error code %s from server.", tostring((data or {}).http_response_code))
             return false
         end
         if M.utils.table.is_empty((data or {}).json_reply or {}) then
@@ -1412,7 +1412,7 @@ M.job.workflow.dispatch:set(
             )
             local res, _, updatelog, response = suricatta.download({ channel = M.channel.main, url = artifact.uri }, target_uri)
             if not M.utils.table.is_empty(response) then
-                suricatta.notify.trace("Got HTTP response code %d from server.", response.http_response_code)
+                suricatta.notify.trace("Got HTTP response code %s from server.", tostring(response.http_response_code))
                 if response.received_headers then
                     for k, v in pairs(response.received_headers) do
                         suricatta.notify.trace("Got HTTP response header: %s = %s", k, v)
@@ -1600,7 +1600,7 @@ M.job.workflow.dispatch:set(
                 dry_run = job.definition:is_dry_run()
             })
             if not M.utils.table.is_empty(response) then
-                suricatta.notify.trace("Got HTTP response code %d from server.", response.http_response_code)
+                suricatta.notify.trace("Got HTTP response code %s from server.", tostring(response.http_response_code))
                 if response.received_headers then
                     for k, v in pairs(response.received_headers) do
                         suricatta.notify.trace("Got HTTP response header: %s = %s", k, v)
