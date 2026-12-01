@@ -381,7 +381,10 @@ int ipc_send_cmd(ipc_message *msg)
 	if (connfd < 0)
 		return -1;
 
-	/* TODO: Check source type */
+	/*
+	 * The type, and for SWUPDATE_SUBPROCESS the source, are checked by
+	 * the daemon: it answers NACK if they are unknown.
+	 */
 	msg->magic = IPC_MAGIC;
 
 	int ret = write(connfd, msg, sizeof(*msg)) != sizeof(*msg) ||
