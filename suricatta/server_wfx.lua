@@ -1938,10 +1938,12 @@ M.channel = setmetatable({}, {
 --- Server information.
 --
 --- @class server
---- @field polldelay  number            Delay between two wfx poll operations in seconds
---- @field yieldtime  server.value      Time to next polling after yielding to wfx in seconds
---- @field reset      function(server)  Reset `server` Table
+--- @field polldelay     number            Delay between two wfx poll operations in seconds
+--- @field yieldtime     server.value      Time to next polling after yielding to wfx in seconds
+--- @field maxredirects  number            Maximum HTTP 204 `Link` Header redirect depth
+--- @field reset         function(server)  Reset `server` Table
 M.server = {
+    maxredirects = 15,
     reset = function(self)
         self.polldelay = nil
         self.yieldtime = { current = nil, default = 10 }
@@ -2262,38 +2264,49 @@ function M.suricatta_funcs.server_start(defaults, argv, fconfig)
         return suricatta.status.EINIT
     end
 
-    repeat until (function()
-        --- @param  url string    URL to query for wfx OpenAPI Specification
-        --- @return boolean|nil   # `true` if specification was found and parsed successfully, `false` otherwise
-        local function fetch_json_schema(url)
-            suricatta.notify.debug("Querying wfx specification at %q", url)
-            local res, _, data = M.channel.main.get { url = url }
-            if res then
-                if data.http_response_code == 204 then -- HTTP error code 204 'No Content'
-                    local link = (data.received_headers['Link'] or ""):match("^<(http[s]*://[%w/%%%-_%.~:]+)>;")
-                    if link == nil then
-                        return false
-                    end
-                    suricatta.notify.debug("Got HTTP 204, following HTTP Header Link to %q", link)
-                    return fetch_json_schema(link)
+    --- @param  url     string   URL to query for wfx OpenAPI Specification
+    --- @param  depth?  integer  Current `Link` Header redirect depth
+    --- @return boolean          # `true` if specification was found and parsed successfully, `false` otherwise
+    local function fetch_json_schema(url, depth)
+        depth = depth or 0
+        suricatta.notify.debug("Querying wfx specification at %q", url)
+        local res, _, data = M.channel.main.get { url = url }
+        if res then
+            if (data or {}).http_response_code == 204 then -- HTTP error code 204 'No Content'
+                if depth >= M.server.maxredirects then
+                    suricatta.notify.warn("Giving up after %d HTTP Header Link redirects.", depth)
+                    return false
                 end
-                return M.job.status:update_json_schema(((data or {}).json_reply or {}))
+                local link = ((data.received_headers or {})['Link'] or ""):match("^<(http[s]*://[%w/%%%-_%.~:]+)>;")
+                if link == nil then
+                    return false
+                end
+                suricatta.notify.debug("Got HTTP 204, following HTTP Header Link to %q", link)
+                return fetch_json_schema(link, depth + 1)
             end
-            suricatta.notify.debug("Got HTTP error code %d", data.http_response_code)
+            return M.job.status:update_json_schema(((data or {}).json_reply or {}))
         end
+        suricatta.notify.debug("Got HTTP error code %s", tostring((data or {}).http_response_code))
+        return false
+    end
 
+    -- Note: `M.job.status.json_schema`'s bounds are set to upstream's, so optimistically falling
+    -- back to those defaults is preferable to not starting up at all.
+    -- Note: `retry_sleep` is set to `CHANNEL_DEFAULT_RESUME_DELAY` by default.
+    if not M.utils.do_retry(5, M.channel.main.options.retry_sleep, function()
         for _, url in ipairs({
-            ("%s/swagger.json"):format(M.channel.main.options.url),
-            ("%s/openapi.json"):format(M.channel.main.options.url),
+            ("%s/swagger.json"):format(configuration.url),
+            ("%s/openapi.json"):format(configuration.url),
         }) do
             if fetch_json_schema(url) then
                 suricatta.notify.debug("Fetched and processed wfx specification.")
                 return true
             end
         end
-        suricatta.notify.warn("Couldn't get wfx specification, sleeping %d seconds ...", M.channel.main.options.retry_sleep)
-        suricatta.sleep(M.channel.main.options.retry_sleep)
-    end)()
+        return false
+    end) then
+        suricatta.notify.warn("Couldn't get wfx specification, using default job status schema.")
+    end
 
     suricatta.notify.info("Running with device ID %q on %q", M.device.id, configuration.url)
     return suricatta.status.OK
