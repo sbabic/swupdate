@@ -480,7 +480,8 @@ M.job = setmetatable({}, {
             local t = getmetatable(tab) or {}
             t.__index = indextab
             t.__newindex = function(_, key, value)
-                if not indextab[key] then
+                local target = getmetatable(tab).__index
+                if target[key] == nil then
                     error(
                         ("Internal Error: Contaminating job Table with %s=%s"):format(
                             tostring(key or "<key>"),
@@ -488,7 +489,7 @@ M.job = setmetatable({}, {
                         )
                     )
                 end
-                rawset(indextab, key, value)
+                rawset(target, key, value)
             end
             return setmetatable(tab, t)
         end
@@ -1156,7 +1157,6 @@ function M.job.definition:update(chan)
         end
         local t = getmetatable(self)
         t.__index = data.json_reply
-        self = setmetatable(self, t)
         return true
     end)
 end
