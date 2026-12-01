@@ -158,6 +158,9 @@ end
 
 --- Merge two Key=Value Tables, leftwards.
 --
+-- Note: Does a deep copy to separate instances, in
+-- particular not copying table references.
+--
 --- @param  tab  table  Destination Table, modified
 --- @param  ovr  table  Table to merge into `tab`, overruling `tab`'s data if existing in `ovr`
 --- @return table       # Merged Table, i.e., `tab`
@@ -169,7 +172,11 @@ function M.utils.table.merge(tab, ovr)
         if istable(v) and istable(tab[k]) then
             M.utils.table.merge(tab[k], v)
         else
-            tab[k] = v
+            if type(v) == "table" then
+                tab[k] = M.utils.table.merge({}, v)
+            else
+                tab[k] = v
+            end
         end
     end
     return tab
@@ -676,7 +683,13 @@ function M.job.status:set(status)
         suricatta.notify.info("Job definition changed, getting new version from server...")
         self.meta.definition:update()
     end
-    return M.utils.table.merge(self.normalize(self), status)
+    self.normalize(self)
+    if type(status.context) == "table" then
+        for k in pairs(self.context) do
+            self.context[k] = nil
+        end
+    end
+    return M.utils.table.merge(self, status) --[[@as job.status]]
 end
 
 --- @class retry_settings
