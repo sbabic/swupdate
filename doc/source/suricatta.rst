@@ -211,7 +211,9 @@ example (see ``job.definition.json_schema`` in ``suricatta/server_wfx.lua``):
     }
 
 The ``type`` list field allows to label update jobs. Labels are sent ``:``-concatenated
-to the progress interface on `Update Activation`_. The only predefined label ``firmware``
+to the progress interface on `Update Activation`_. Each label may only contain characters
+of the POSIX Portable Filename Character Set (``A-Z``, ``a-z``, ``0-9``, ``.``, ``_``,
+``-``), a job definition with other characters is rejected. The only predefined label ``firmware``
 instructs the wfx Lua Suricatta module to record an installed update to the bootloader
 environment (see :doc:`bootloader_interface`).
 Within the artifacts list, only the ``uri`` field is strictly required for each artifact

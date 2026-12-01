@@ -211,44 +211,20 @@ function M.utils.table.is_empty(tbl)
     return not next(tbl)
 end
 
---- Enquote a String array's elements.
+--- ASCII-clean and trim a String.
 --
---- @param  t  string[]  String array to quote elements of
---- @return string[]     # Element-quoted string array
-function M.utils.string.enquote(t)
-    local quoted = {}
-    for _, v in ipairs(t) do
-        quoted[#quoted + 1] = ('"%s"'):format(v)
-    end
-    return quoted
-end
-
---- Escape and trim a String.
+-- Removes:
+-- - `"` and `\` to ease JSON construction w/o semantic escaping
+-- - all control and non-ASCII (\128-\255) characters
+-- - collapses whitespace runs to a single one (and trims the result)
 --
--- The default substitutions table is suitable for escaping
--- to proper JSON.
---
---- @param  str      string  The JSON string to be escaped
---- @param  substs?  table   Substitutions to apply (optional)
---- @return string           # The escaped JSON string
-function M.utils.string.escape(str, substs)
-    local escapes = '[%z\1-\31"\\]'
-    if not substs then
-        substs = {
-            ['"'] = '"',
-            ["\\"] = "\\\\",
-            ["\b"] = "",
-            ["\f"] = "",
-            ["\n"] = "",
-            ["\r"] = "",
-            ["\t"] = "",
-        }
-    end
-    substs.__index = function(_, c)
-        return ("\\u00%02X"):format(c:byte())
-    end
-    setmetatable(substs, substs)
-    return str:gsub(escapes, substs):match("^%s*(.-)%s*$"):gsub("%s+", " ")
+--- @param  str  string  The string to be cleaned
+--- @return string       # The cleaned string
+function M.utils.string.clean(str)
+    return ((tostring(str)
+        :gsub("%s", " ")
+        :gsub('[%c"\\\128-\255]', "")
+        :match("^%s*(.-)%s*$") or ""):gsub("%s+", " "))
 end
 
 --- Execute a callback with retries and pause in between.
@@ -593,15 +569,25 @@ M.job.status = {
 }
 setmetatable(M.job.status, {
     __tostring = function(self)
-        local context = ([[{ "lines": [%s] }]]):format(
-            table.concat(M.utils.string.enquote(self.context or {}), self.json_schema.context.delimiter)
-        )
+        local message = M.utils.string.clean(self.message)
+        local maxlength = self.json_schema.message.max
+        if maxlength and #message > maxlength then
+            suricatta.notify.debug("Job Status message is %d > %d characters, truncated.", #message, maxlength)
+            message = message:sub(1, maxlength)
+        end
+        local context = M.job.status.render_context(self.context)
+        maxlength = self.json_schema.context.max
+        if maxlength and #context > maxlength then
+            local msg = ("Job Status context is %d > %d characters, dropped."):format(#context, maxlength)
+            suricatta.notify.warn(msg)
+            context = M.job.status.render_context({ ([[1: %s]]):format(msg) })
+        end
         if
             not M.utils.validate_json_schema({
                 state = self.state,
                 clientId = M.device.id,
                 progress = self.progress,
-                message = self.message,
+                message = message,
                 context = context,
             }, self.json_schema)
         then
@@ -611,12 +597,30 @@ setmetatable(M.job.status, {
             ([["state": "%s"]]):format(self.state),
             ([["clientId": "%s"]]):format(M.device.id),
             ([["progress": %.0f]]):format(self.progress),
-            ([["message": "%s"]]):format(self.message),
+            ([["message": "%s"]]):format(message),
             ([["context": %s]]):format(context),
         }
-        return M.utils.string.escape(([[{%s}]]):format(table.concat(status, ", ")))
+        local text = ([[{%s}]]):format(table.concat(status, ", "))
+        if not suricatta.json.validate(text) then
+            error(("Internal Error: job status is not valid JSON: %s"):format(text))
+        end
+        return text
     end,
 })
+
+--- Render `job.status.context` as JSON object.
+--
+--- @param  lines  string[]  Context lines to render
+--- @return string           # `{ "lines": [ ... ] }` JSON object
+function M.job.status.render_context(lines)
+    local rendered = {}
+    for _, line in ipairs(lines or {}) do
+        rendered[#rendered + 1] = ('"%s"'):format(M.utils.string.clean(line))
+    end
+    return ([[{ "lines": [%s] }]]):format(
+        table.concat(rendered, M.job.status.json_schema.context.delimiter)
+    )
+end
 
 --- Update job status JSON schema from its OpenAPI specification.
 --
@@ -1143,14 +1147,25 @@ end
 
 --- Prepare and Check Job definition.
 --
---- @return boolean  # `true` if preparation succeeded, `false` otherwise
-function M.job.definition:prepare()
-    if #table.concat(self.type, ":") > 2048 then
-        suricatta.notify.error("Validation Error: definition's .type is > %d chars.", 2048 - (#self.type - 1))
+--- @param  definition  job.definition?  Job definition to prepare, defaults to `self`'s
+--- @return boolean                      # `true` if preparation succeeded, `false` otherwise
+function M.job.definition:prepare(definition)
+    definition = definition or self
+    -- Each `.type` must consist of POSIX Portable Filename Characters only.
+    -- Note: `:` is excluded as it's the delimiter of concatenated types, see `types()`.
+    for _, t in ipairs(definition.type) do
+        if has_posix_nonportable_chars(t) then
+            suricatta.notify.error("Validation Error: .type '%s' includes non-POSIX Portable Filename characters", t)
+            return false
+        end
+    end
+    local concat_types = table.concat(definition.type, ":")
+    if #concat_types > 2048 then
+        suricatta.notify.error("Validation Error: definition's .type is > %d chars.", 2048 - (#definition.type - 1))
         return false
     end
-    for i, v in ipairs(self.type) do
-        self.type[v] = i
+    for i, v in ipairs(definition.type) do
+        definition.type[v] = i
     end
     return true
 end
@@ -1160,7 +1175,8 @@ end
 --- @param  definition  job.definition?  Job definition other than `self`'s
 --- @return boolean                      # `true` if the job's definition is valid, `false` otherwise
 function M.job.definition:validate(definition)
-    return M.utils.validate_json_schema(definition or self, self.json_schema) and self:prepare()
+    definition = definition or self
+    return M.utils.validate_json_schema(definition, self.json_schema) and self:prepare(definition)
 end
 
 --- Test whether update artifact is of (default) type "firmware".
@@ -1186,6 +1202,13 @@ function M.job.definition:is_dry_run()
     return self.type["dry-run"] ~= nil
 end
 
+--- Get the update type(s) as `:`-concatenated String.
+--
+--- @return string  # `:`-concatenated update type(s)
+function M.job.definition:types()
+    return table.concat(self.type, ":")
+end
+
 -- ┌───────────────────────────────────────────────────────────────────────────
 -- │  DeviceArtifactUpdate :: Transitions
 -- └───────────────────────────────────────────────────────────────────────────
@@ -1193,17 +1216,17 @@ end
 --- Helper function to truncate installation logs to maximal length.
 --
 --- @param  log        table   Table with log lines
---- @param  maxlength  number  Maximal String length
---- @param  delimiter  string  JSON list delimiter
---- @return string[]           # Table with log lines, `delimiter`-concatenated less than `maxlength` characters
-local function prepare_logs(log, maxlength, delimiter)
+--- @return string[]           # Table with log lines, less than `json_schema.context.max` characters
+local function prepare_logs(log)
+    local maxlength = M.job.status.json_schema.context.max or math.huge
+    local delimiter = M.job.status.json_schema.context.delimiter or ", "
     local details = {}
-    -- Some headroom for JSON enclosure in status message.
-    local length = 50
+    -- Headroom for the `{ "lines": [] }` enclosure added by `render_context()`
+    local length = #M.job.status.render_context({})
     for index, line in M.utils.ripairs(log or {}) do
-        local message = ([[%d: %s]]):format(index, M.utils.string.escape(line))
-        -- Add JSON list delimiter length plus \n to string length
-        length = length + #message + #delimiter + 1
+        local message = ([[%d: %s]]):format(index, line)
+        -- Budget the line quoted and escaped plus the list delimiter.
+        length = length + #('"%s"'):format(M.utils.string.clean(message)) + #delimiter
         if length > maxlength then
             break
         end
@@ -1269,23 +1292,25 @@ end
 --
 --- @param job  job
 local function send_progress_activation_msg(job)
-    suricatta.notify.progress(M.utils.string
-        .escape([[
-        {
+    -- Note: Progress clients such as `swupdate-progress` do string matching,
+    -- hence the careful formatting:
+    local text = ([[{
             "source": %s,
             "module": "wfx",
             "state": "ACTIVATING",
             "progress": 100,
             "message": "%s",
             "dry_run": %s
-        }
-        ]])
-        :format(
-            suricatta.ipc.sourcetype.SOURCE_SURICATTA,
-            table.concat(job.definition.type, ":"),
-            job.definition:is_dry_run()
-        )
+        }]]):format(
+        suricatta.ipc.sourcetype.SOURCE_SURICATTA,
+        job.definition:types(),
+        tostring(job.definition:is_dry_run())
     )
+    if not suricatta.json.validate(text) then
+        suricatta.notify.error("Internal Error: Activation message is not valid JSON: %s", text)
+        return
+    end
+    suricatta.notify.progress(text)
 end
 
 --- Helper function to set persistent bootloader state.
@@ -1356,11 +1381,10 @@ M.job.workflow.dispatch:set(
             "%s Version '%s' (Type: %s).",
             self.to.name,
             job.definition.version,
-            table.concat(job.definition.type, ":")
+            job.definition:types()
         )
 
         for count, artifact in ipairs(job.definition.artifacts) do
-            local source_uri = M.utils.string.escape(artifact.uri, { ['"'] = '"', ["\\"] = "" })
             local target_uri = ("%s%s_%d.swu"):format(suricatta.get_tmpdir(), job.id, count)
             suricatta.notify.debug(
                 "[  0%%] [%s] Artifact %d/%d: '%s' from %q.",
@@ -1368,9 +1392,9 @@ M.job.workflow.dispatch:set(
                 count,
                 #job.definition.artifacts,
                 artifact.name,
-                source_uri
+                artifact.uri
             )
-            local res, _, updatelog, response = suricatta.download({ channel = M.channel.main, url = source_uri }, target_uri)
+            local res, _, updatelog, response = suricatta.download({ channel = M.channel.main, url = artifact.uri }, target_uri)
             if not M.utils.table.is_empty(response) then
                 suricatta.notify.trace("Got HTTP response code %d from server.", response.http_response_code)
                 if response.received_headers then
@@ -1386,11 +1410,7 @@ M.job.workflow.dispatch:set(
                 return job.workflow:fail(
                     job,
                     msg,
-                    prepare_logs(
-                        updatelog,
-                        job.status.json_schema.context.max or math.huge,
-                        job.status.json_schema.context.delimiter or ", "
-                    )
+                    prepare_logs(updatelog)
                 )
             end
             sync_job_status {
@@ -1536,20 +1556,18 @@ M.job.workflow.dispatch:set(
 
         open_progress_channel()
 
-        suricatta.notify.progress(
-            M.utils.string.escape([[{ "reboot-mode" : "no-reboot"}]]),
-            suricatta.ipc.progress_cause.CAUSE_REBOOT_MODE
-        )
+        -- Do *not* reboot after installation, only after activation.
+        suricatta.notify.progress([[{ "reboot-mode" : "no-reboot"}]], suricatta.ipc.progress_cause.CAUSE_REBOOT_MODE)
 
         suricatta.notify.debug(
             "%s Version '%s' (Type: %s).",
             self.to.name,
             job.definition.version,
-            table.concat(job.definition.type, ":")
+            job.definition:types()
         )
 
         for count, artifact in ipairs(job.definition.artifacts) do
-            local source_uri = M.utils.string.escape(artifact.uri, { ['"'] = '"', ["\\"] = "" })
+            local source_uri = artifact.uri
             if job.workflow.transitions[M.state.dau.DOWNLOAD] then
                 source_uri = ("file://%s%s_%d.swu"):format(suricatta.get_tmpdir(), job.id, count)
             end
@@ -1582,11 +1600,7 @@ M.job.workflow.dispatch:set(
                 return job.workflow:fail(
                     job,
                     msg,
-                    prepare_logs(
-                        updatelog,
-                        job.status.json_schema.context.max or math.huge,
-                        job.status.json_schema.context.delimiter or ", "
-                    )
+                    prepare_logs(updatelog)
                 )
             end
             sync_job_status {
@@ -2344,22 +2358,21 @@ suricatta.server.register(M.suricatta_funcs.send_target_data, suricatta.server.S
 function M.suricatta_funcs.ipc(message)
     message = message or {}
     if not message.json then
-        return M.utils.string.escape([[{ "request": "IPC requests must be JSON formatted" }]], { ['"'] = '"' }),
-            suricatta.status.EBADMSG
+        return [[{ "request": "IPC requests must be JSON formatted" }]], suricatta.status.EBADMSG
     end
     message.msg = message.msg or "<NONE>"
     if message.cmd == message.commands.CONFIG then
         suricatta.notify.debug("Got IPC configuration message: %s", message.msg)
         if message.json.polling then
             M.server.polldelay = tonumber(message.json.polling) or M.server.polldelay
-            return M.utils.string.escape([[{ "reply": "applied" }]], { ['"'] = '"' }), suricatta.status.OK
+            return [[{ "reply": "applied" }]], suricatta.status.OK
         end
     elseif message.cmd == message.commands.ACTIVATION then
         suricatta.notify.debug("Got IPC activation message: %s", message.msg)
-        return M.utils.string.escape([[{ "request": "inapplicable" }]], { ['"'] = '"' }), suricatta.status.OK
+        return [[{ "request": "inapplicable" }]], suricatta.status.OK
     end
     suricatta.notify.warn("Got unknown IPC message: %s", message.msg)
-    return M.utils.string.escape([[{ "request": "unknown" }]], { ['"'] = '"' }), suricatta.status.EBADMSG
+    return [[{ "request": "unknown" }]], suricatta.status.EBADMSG
 end
 suricatta.server.register(M.suricatta_funcs.ipc, suricatta.server.IPC)
 
