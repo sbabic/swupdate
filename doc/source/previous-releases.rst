@@ -5,6 +5,7 @@
 Documentation for previous releases
 ===================================
 
+- `2026.05 <./2026.05/index.html>`_
 - `2025.12 <./2025.12/index.html>`_
 - `2025.05 <./2025.05/index.html>`_
 - `2024.12 <./2024.12/index.html>`_
