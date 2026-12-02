@@ -2307,7 +2307,7 @@ function M.suricatta_funcs.server_start(defaults, argv, fconfig)
         end
     end
 
-    if not configuration.url or type(configuration.url) ~= "string" then
+    if not configuration.url or type(configuration.url) ~= "string" or #configuration.url == 0 then
         suricatta.notify.error("Mandatory parameter missing/mis-typed: URL")
         return suricatta.status.EINIT
     end
@@ -2342,7 +2342,13 @@ function M.suricatta_funcs.server_start(defaults, argv, fconfig)
     end
 
     M.server.polldelay = configuration.polldelay
-    M.server.yieldtime.default = configuration.yieldtime or M.server.yieldtime.default
+    local yieldtime = tonumber(configuration.yieldtime)
+    yieldtime = yieldtime and math.floor(yieldtime)
+    if yieldtime and yieldtime >= 1 then
+        M.server.yieldtime.default = yieldtime
+    elseif configuration.yieldtime ~= nil then
+        suricatta.notify.warn("Invalid yieldtime %s, using %s.", tostring(configuration.yieldtime), M.server.yieldtime.default)
+    end
 
     M.channel.main = M.channel(M.utils.table.merge({
         -- An API Gateway may use this information to do steering.
@@ -2411,10 +2417,13 @@ suricatta.server.register(M.suricatta_funcs.server_start, suricatta.server.SERVE
 --
 --- @return suricatta.status  # Suricatta return code
 function M.suricatta_funcs.server_stop()
-    for name, chan in pairs(M.channel) do
-        chan.close()
-        M.channel[name] = nil
+    for _, chan in pairs(M.channel) do
+        if type(chan.close) == "function" then
+            chan.close()
+        end
     end
+    -- Preserve the `__call()` metamethod.
+    M.channel = setmetatable({}, getmetatable(M.channel))
     M.device:reset()
     M.server:reset()
     return suricatta.status.OK
@@ -2435,7 +2444,13 @@ function M.suricatta_funcs.get_polling_interval()
     -- While an update action is in progress, report the (likely short)
     -- `yieldtime` as time between two polling intervals so not to wait
     -- excessively long when a large (regular) polling interval is chosen.
-    return M.server.yieldtime.current or M.server.polldelay
+    local interval = M.server.yieldtime.current or M.server.polldelay or M.server.yieldtime.default
+    interval = tonumber(interval)
+    if not interval or interval < 1 then
+        --- @type number
+        return M.server.yieldtime.default
+    end
+    return math.floor(interval)
 end
 suricatta.server.register(M.suricatta_funcs.get_polling_interval, suricatta.server.GET_POLLING_INTERVAL)
 
@@ -2464,6 +2479,10 @@ function M.suricatta_funcs.ipc(message)
     message = message or {}
     if not message.json then
         return [[{ "request": "IPC requests must be JSON formatted" }]], suricatta.status.EBADMSG
+    end
+    if type(message.commands) ~= "table" then
+        suricatta.notify.error("Got malformed IPC message: 'commands' table missing.")
+        return [[{ "request": "malformed" }]], suricatta.status.EBADMSG
     end
     message.msg = message.msg or "<NONE>"
     if message.cmd == message.commands.CONFIG then
