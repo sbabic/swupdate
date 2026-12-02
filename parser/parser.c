@@ -574,7 +574,7 @@ static int parse_common_attributes(parsertype p, void *elem, struct img_type *im
 {
 	char seek_str[MAX_SEEK_STRING_SIZE];
 	const char *compressed, *encrypted;
-	unsigned long offset = 0;
+	unsigned long long offset = 0;
 
 	/*
 	 * GET_FIELD_STRING does not touch the passed string if it is not
