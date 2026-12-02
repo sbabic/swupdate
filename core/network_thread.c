@@ -663,7 +663,7 @@ void *network_thread (void *data)
 					sizeof(msg.data.revisions.revision));
 				break;
 			case SET_UPDATE_STATE:
-				value = *(update_state_t *)msg.data.msg;
+				value = (update_state_t)msg.data.msg[0];
 				msg.type = (is_valid_state(value) &&
 					    save_state(value) == SERVER_OK)
 					       ? ACK
