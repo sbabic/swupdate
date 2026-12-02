@@ -938,14 +938,16 @@ end
 --- @return transition.result   # Result of transition execution function or `nil` if none found
 --- @return ...?                # Additional return values of the transition execution function
 function M.job.workflow:call(from, to, ...)
-    --- @type job.workflow.transition
-    local trans = M.utils.table.ifilter(self.transitions[from] or {}, function(t)
+    --- @type job.workflow.transition[]
+    local matches = M.utils.table.ifilter(self.transitions[from] or {}, function(t)
         --- @cast t job.workflow.transition
         return t.to.name ~= to
-    end)[1]
-    if not trans then
+    end)
+    if #matches ~= 1 then
         error(("Runtime Error: More than one transition %s → %s or not existent!"):format(from, to))
     end
+    --- @type job.workflow.transition
+    local trans = matches[1]
     suricatta.notify.info(
         "Invoking transition %s:%s → %s:%s",
         trans.from.type,
@@ -972,7 +974,8 @@ local function do_advance(self, silent, func, ...)
     }
     for trans in M.dau.sequencer(M.utils.table.ifilter(self.transitions[self.meta.status.state] or {}, func)) do
         if not silent then
-            local msg = (select(1, ...))
+            -- Note: `...` is `(job, message, ...)` as passed on to `trans:execute()`.
+            local msg = (select(2, ...))
             --- @cast trans job.workflow.transition
             suricatta.notify.info(
                 "Executing transition %s:%s → %s:%s%s",
@@ -1120,13 +1123,11 @@ function M.dau.sequencer(transitions)
         local bucket = trans[t.to.type]
         trans[bucket][#trans[bucket] + 1] = t
     end
-    table.sort(trans[1], function(a, _)
+    table.sort(trans[1], function(a, b)
         --- @cast a job.workflow.transition
-        if a.from.name == a.to.name then
-            -- Sort self-looping transitions first.
-            return true
-        end
-        return false
+        --- @cast b job.workflow.transition
+        -- Sort self-looping transitions first.
+        return a.from.name == a.to.name and b.from.name ~= b.to.name
     end)
     local i = { bucket = 1, index = 0 }
     local function get(tab)
