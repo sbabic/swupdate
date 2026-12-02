@@ -43,6 +43,7 @@ extern bool stream_wkup;
 extern pthread_mutex_t stream_mutex;
 char *swupdate_get_decrypt_key(void);
 char swupdate_get_decrypt_keylen(void);
+extern char *SOCKET_CTRL_PATH;
 
 static char tmpdir[] = "/tmp/swupdate-test-netthr-XXXXXX";
 static struct installer inst;
@@ -450,6 +451,14 @@ static int netthr_group_setup(void **state)
 	/* the control socket is created in TMPDIR */
 	setenv("TMPDIR", tmpdir, 1);
 	unsetenv("RUNTIME_DIRECTORY");
+
+	/*
+	 * A socket path configured at compile time (CONFIG_SOCKET_CTRL_PATH)
+	 * overrides $TMPDIR. In a build environment that path is usually not
+	 * writable, so force the control socket into the temporary directory.
+	 */
+	if (asprintf(&SOCKET_CTRL_PATH, "%s/%s", tmpdir, "sockinstctrl") < 0)
+		return -1;
 
 	/* configuration as set up by SWUpdate at startup */
 	cfg = get_swupdate_cfg();

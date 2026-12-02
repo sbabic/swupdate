@@ -219,6 +219,14 @@ static int progthr_group_setup(void **state)
 	setenv("TMPDIR", tmpdir, 1);
 	unsetenv("RUNTIME_DIRECTORY");
 
+	/*
+	 * A socket path configured at compile time (CONFIG_SOCKET_PROGRESS_PATH)
+	 * overrides $TMPDIR. In a build environment that path is usually not
+	 * writable, so force the progress socket into the temporary directory.
+	 */
+	if (asprintf(&SOCKET_PROGRESS_PATH, "%s/%s", tmpdir, "swupdateprog") < 0)
+		return -1;
+
 	/* configuration as set up by SWUpdate at startup */
 	cfg = get_swupdate_cfg();
 	cfg->progress_socket_mode = 0600;
