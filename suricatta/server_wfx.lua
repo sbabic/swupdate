@@ -16,11 +16,11 @@ suricatta = require("suricatta")
 
 -- Cater for table.unpack() on Lua 5.1 / LuaJIT
 if not table.pack then
-    ---@diagnostic disable-next-line: duplicate-set-field
+    --- @diagnostic disable-next-line: duplicate-set-field
     table.pack = function(...)
         return { n = select("#", ...), ... }
     end
-    ---@diagnostic disable-next-line: deprecated
+    --- @diagnostic disable-next-line: deprecated
     table.unpack = unpack
 end
 
@@ -56,7 +56,7 @@ M.utils.GETOPT_ARG = {
 --- Simplistic getopt(3)-alike.
 --
 -- The following getopt(3) features are not supported:
--- * multiple identical short option arguments (e.g. `-v -v`),
+-- * multiple identical short option arguments (e.g. `-v -v`), the last one "wins",
 -- * optional arguments, e.g., `-v [level]`,
 -- * non-option arguments.
 -- Unknown options given are (silently) ignored.
@@ -311,6 +311,10 @@ end
 --- @param  path?   string  Initial path
 --- @return boolean         # `true` if `data` satisfies schema, `false` otherwise
 function M.utils.validate_json_schema(data, schema, path)
+    --- @param def  table          Data to check against `v`
+    --- @param k    string|number  Key
+    --- @param v    table          Schema (sub-)definition
+    --- @param p    string         Path to `k`
     local function check_types(def, k, v, p)
         if def[k] == nil then
             if v.optional == true then
@@ -352,11 +356,11 @@ function M.utils.validate_json_schema(data, schema, path)
         end
         if type(def[k]) == "number" then
             if v.min and def[k] < v.min then
-                suricatta.notify.error("Validation Error: JSON key '%s/%s' < %s", p, k, tostring(v.min))
+                suricatta.notify.error("Validation Error: JSON key '%s/%s' = %s < %s", p, k, tostring(def[k]), tostring(v.min))
                 return false
             end
             if v.max and def[k] > v.max then
-                suricatta.notify.error("Validation Error: JSON key '%s/%s' > %s", p, k, tostring(v.max))
+                suricatta.notify.error("Validation Error: JSON key '%s/%s' = %s > %s", p, k, tostring(def[k]), tostring(v.max))
                 return false
             end
         end
@@ -755,7 +759,7 @@ function M.job.status:send(chan, retry)
     local retries = (retry or {}).retries or chan.options.retries or 5
     local retry_sleep = (retry or {}).retry_sleep or chan.options.retry_sleep or 5
     local msg = tostring(self)
-    return M.utils.do_retry(retries, retry_sleep, function()
+    return (M.utils.do_retry(retries, retry_sleep, function()
         local res, _, data = chan.put {
             url = ("%s/jobs/%s/status"):format(chan.options.url, self.meta.id),
             content_type = "application/json",
@@ -781,7 +785,7 @@ function M.job.status:send(chan, retry)
             self:set(data.json_reply)
         end
         return true
-    end)
+    end))
 end
 
 -- ┌───────────────────────────────────────────────────────────────────────────
@@ -1204,7 +1208,7 @@ M.dau.DEFAULT_UPDATE_TYPE = "firmware"
 --
 --- @class job.definition
 --- @field version    string                         Version of the Update
---- @field type       string[] | {[string]: number}  Type of the Update
+--- @field type       string[] | {[string]: number}  Type(s) of the Update
 --- @field artifacts  job.definition.artifact[]      List of Artifacts to install
 --- @field meta       job                            This job definitions' `job`
 M.job.definition = {}
@@ -1256,6 +1260,7 @@ M.job.definition.json_schema = {
 --- @param chan?  suricatta.open_channel  The channel to get the definition update over
 function M.job.definition:update(chan)
     chan = chan or M.channel.main
+    --- @type number This is set per default on channel instantiation
     M.utils.do_retry(math.huge, chan.options.retry_sleep, function()
         local res, _, data = chan.get {
             url = ("%s/jobs/%s/definition"):format(chan.options.url, self.meta.id),
@@ -1412,7 +1417,7 @@ local function sync_job_status(status)
     local transition = status[1]
     local job = status[2]
     return job.status
-        ---@diagnostic disable-next-line: missing-fields
+        --- @diagnostic disable-next-line: missing-fields
         :set({
             state = status.state or transition.to.name,
             message = status.message or "",
@@ -1455,18 +1460,18 @@ end
 -- Storing the persistent state `pstate` is retried up to 3 times
 -- with 3 seconds pause in between each try if it has failed.
 --
---- @param  pstate  number  Any of `suricatta.pstate`'s enum values
---- @return boolean         # `true` if persistent state is set, `false` otherwise
+--- @param  pstate  integer  Any of `suricatta.pstate`'s enum values
+--- @return boolean          # `true` if persistent state is set, `false` otherwise
 local function save_pstate(pstate)
     suricatta.notify.debug("Setting persistent state to %s.", suricatta.pstate[pstate])
-    return M.utils.do_retry(3, 3, function()
+    return (M.utils.do_retry(3, 3, function()
         if suricatta.pstate.save(pstate) then
             suricatta.notify.debug("Persistent state set to %s.", suricatta.pstate[pstate])
             return true
         end
         suricatta.notify.error("Error setting persistent state information, retrying in a few seconds.")
         return false
-    end)
+    end))
 end
 
 --- Helper function to check if `pstate` allows starting a new job.
@@ -1934,7 +1939,7 @@ M.job.workflow.dispatch:set(
     M.state.dau.ACTIVATING,
     --- @param  self     job.workflow.transition
     --- @param  job      job
-    --- @param  pstate?  number
+    --- @param  pstate?  integer
     --- @return transition.result
     function(self, job, pstate)
         if not job.definition:is_firmware() then
@@ -2036,12 +2041,13 @@ M.job.workflow.dispatch:set(
 --- Device state and information.
 --
 --- @class device
---- @field pstate  number            Persistent state ID number ∈ suricatta.pstate
+--- @field pstate  integer           Persistent state ID number ∈ suricatta.pstate
 --- @field id      string            Device ID
 --- @field version string            Device client version information, sent to server in HTTP Header
 --- @field reset   function(device)  Reset `device` Table
 M.device = {
     version = (function()
+        --- @type suricatta.version
         local version = suricatta.getversion()
         local format = "SWUpdate %04u.%02u"
         if version.sublevel > 0 then
@@ -2595,6 +2601,8 @@ suricatta.server.register(M.suricatta_funcs.send_target_data, suricatta.server.S
 --- Handle IPC messages sent to Suricatta Lua module.
 --
 -- Lua counterpart of `server_op_res_t server_ipc(ipc_message *msg)`.
+--
+-- Note: `CMD_ENABLE` is handled in `suricatta/suricatta.c`.
 --
 --- @param  message  suricatta.ipc.ipc_message  The IPC message sent
 --- @return string                              # IPC JSON reply string
