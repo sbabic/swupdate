@@ -552,7 +552,7 @@ end
 
 --- Mark the job as invalid.
 function M.job:invalidate()
-    if self.id then
+    if self.id and self.id ~= "0xDEAD1D" then
         self.id = "0xDEAD1D"
     end
 end
@@ -1056,10 +1056,10 @@ end
 --- @param  status  job.status    Job status to test for terminal state
 --- @return boolean?              # `true` if current state is terminal, `false` otherwise
 function M.job.workflow:terminated(status)
-    M.job.status.normalize(status)
     return M.utils.table.contains(
         { M.state.types.FAILED, M.state.types.CLOSED },
-        (self.states[status.state] or {}).type
+        --- @diagnostic disable-next-line: need-check-nil
+        (self.states[(status or {}).state or ""] or {}).type
     )
 end
 
@@ -2063,18 +2063,20 @@ function M.suricatta_funcs.has_pending_action()
     --- @param  url  string  URL to query
     --- @return boolean      # `true` if wfx responded, `false` on network error
     --- @return table?       # Lua Table-ified JSON response or `nil` on error
+    --- @return number?      # HTTP response code on error, if any
     local function query_wfx(url)
         suricatta.notify.debug("Suricatta querying %q", url)
         local res, _, data = M.channel.main.get {
             url = url,
         }
         if not res then
-            suricatta.notify.debug("Got HTTP error code %d from server.", data.http_response_code)
-            return false
+            local code = (data or {}).http_response_code
+            suricatta.notify.debug("Got HTTP error code %s from server.", tostring(code))
+            return false, nil, code
         end
         if M.utils.table.is_empty((data or {}).json_reply or {}) then
             suricatta.notify.warn("Got bad JSON response from server: %q", tostring(data))
-            return true
+            return false
         end
         return true, data.json_reply
     end
@@ -2097,6 +2099,7 @@ function M.suricatta_funcs.has_pending_action()
                 return response, j
             end
             suricatta.notify.error("Job validation failed, skipping job.")
+            M.job:invalidate()
         end
         return response
     end
@@ -2109,7 +2112,14 @@ function M.suricatta_funcs.has_pending_action()
         if M.job:invalid() then
             return true
         end
-        return query_wfx(("%s/jobs/%s"):format(M.channel.main.options.url, M.job.id))
+        local response, data, code = query_wfx(("%s/jobs/%s"):format(M.channel.main.options.url, M.job.id))
+        if not response and code == 404 then
+            -- The job was deleted on wfx. Report a response without a job,
+            -- so that the current job is invalidated and a new one queried.
+            suricatta.notify.warn("Job %s vanished from server, considering it terminated.", M.job.id)
+            return true
+        end
+        return response, data
     end
 
     M.server.yieldtime.current = nil
@@ -2120,16 +2130,27 @@ function M.suricatta_funcs.has_pending_action()
         suricatta.notify.debug("Got no response from server: sleeping ...")
         return suricatta.status.NO_UPDATE_AVAILABLE
     end
+    if j and (type(j.status) ~= "table" or type(j.status.state) ~= "string") then
+        suricatta.notify.error("Got malformed job from server: no status Table.")
+        return suricatta.status.EAGAIN
+    end
     if not j or M.job.workflow:terminated(j.status) then
         M.job:invalidate()
+        -- Note: A new job's status is normalized and bound by `M.job()`.
+        -- It must *not* be `job.status:set()` here.
         response, j = get_new_job()
         if not response or not j then
             suricatta.notify.debug("Got no response or no job: sleeping ...")
             return suricatta.status.NO_UPDATE_AVAILABLE
         end
+    else
+        -- Sync the current job's status with wfx's view of it.
+        M.job.status:set(j.status)
+        if M.job:invalid() then
+            return suricatta.status.NO_UPDATE_AVAILABLE
+        end
     end
 
-    M.job.status:set(j.status)
     if not M.job.workflow:can_advance() then
         suricatta.notify.debug("No (further) transitions to take: sleeping ...")
         return suricatta.status.EAGAIN
@@ -2137,7 +2158,7 @@ function M.suricatta_funcs.has_pending_action()
 
     M.server.yieldtime.current = M.server.yieldtime.default
     suricatta.notify.info("Processing job ID %s in state %s ...", M.job.id, M.job.status.state)
-    _ = M.job.workflow:advance(M.job)
+    M.job.workflow:advance(M.job)
     suricatta.notify.info("Yielding to wfx.")
     return suricatta.status.OK
 end
