@@ -583,13 +583,15 @@ M.job.status = {
     --
     --- @class job.status.json_schema
     --
-    -- JSON schema to comply to when sending status updates to wfx.
+    -- JSON schema to comply to when sending status updates to wfx, see
+    -- `JobStatus` in https://github.com/siemens/wfx/blob/main/spec/wfx.openapi.yml
     --
     json_schema = {
         clientId = { type = "string", min = 1 },
         state = { type = "string", min = 1 },
         progress = { type = 100, max = 100, min = 0 },
         message = { type = "string", max = 1024, min = 0 },
+        definitionHash = { type = "string", max = 64, min = 0, optional = true },
         context = { type = "string", max = 2000, delimiter = ", " },
     },
 }
@@ -687,8 +689,26 @@ function M.job.status.normalize(status)
     status.progress = status.progress or 0
     status.message = status.message or ""
     status.context = status.context or {}
+    status.definitionHash = status.definitionHash or ""
     return status
 end
+
+--- ID of the job whose definition wfx reported as changed, yet to be fetched.
+--
+-- Set by `job.status:set()`, which may run on the progress reporting thread
+-- while the main thread transfers over `M.channel.main`, and consumed by
+-- `has_pending_action()` on the main thread.
+--
+--- @type string?
+local definition_changed = nil
+
+--- Whether the last `job.definition:update()` got an invalid job definition.
+--
+-- Retrying won't fix an invalid job definition, so `update()` gives up and
+-- flags it here for `has_pending_action()` to fail the job.
+--
+--- @type boolean
+local definition_invalid = false
 
 --- Set job status information.
 --
@@ -698,9 +718,16 @@ function M.job.status:set(status)
     if not status.state then
         error("Internal Error: job.status:set() must be called with the .state field set.")
     end
-    if self.definitionHash and status.definitionHash and self.definitionHash ~= status.definitionHash then
-        suricatta.notify.info("Job definition changed, getting new version from server...")
-        self.meta.definition:update()
+    if type(status.definitionHash) ~= self.json_schema.definitionHash.type then
+        status.definitionHash = nil
+    end
+    if self.definitionHash and #self.definitionHash > 0 and
+        status.definitionHash and #status.definitionHash > 0 and
+        self.definitionHash ~= status.definitionHash then
+        -- Only mark it here; fetching it now could use `M.channel.main`
+        -- concurrently with the main thread, see `definition_changed`.
+        suricatta.notify.info("Job definition changed, marking it for update.")
+        definition_changed = self.meta.id
     end
     self.normalize(self)
     if type(status.context) == "table" then
@@ -1026,11 +1053,33 @@ end
 
 --- Terminate Workflow processing with Failure.
 --
+-- A failed firmware update must not be booted into. Hence, if the job got as far
+-- as ACTIVATE → ACTIVATING, reset the persistent state of IN_PROGRESS or
+-- INSTALLED to OK but only in the ACTIVATE and ACTIVATING states.
+-- An INSTALLED persistent state in other states stems from a previous job pending
+-- activation (see `is_pstate_ok()`). A TESTING persistent state, i.e., having
+-- test-booted into the update already, is left as is so that the bootloader
+-- falls back to the previous firmware as the update isn't confirmed.
+--
 --- @param  self  job.workflow  This `job.workflow` instance
 --- @param  ...   any           Additional data passed to the transition execution function, if any
 --- @return transition.result   # Result of transition execution function
 --- @return ...?                # Additional return values of the transition execution function
 function M.job.workflow:fail(...)
+    --- @type job
+    local job = (select(1, ...))
+    if job and M.utils.table.contains({ M.state.dau.ACTIVATE, M.state.dau.ACTIVATING }, job.status.state)
+        and job.definition:is_firmware() and not job.definition:is_dry_run() then
+        local pstate = suricatta.pstate.get()
+        if pstate == suricatta.pstate.IN_PROGRESS or pstate == suricatta.pstate.INSTALLED then
+            suricatta.notify.warn("Failing update, resetting persistent state %s to OK.", suricatta.pstate[pstate])
+            if not suricatta.pstate.save(suricatta.pstate.OK) then
+                suricatta.notify.error("Cannot reset persistent state, not failing update yet.")
+                return M.transition.result.FAIL_YIELD
+            end
+            M.device.pstate = suricatta.pstate.OK
+        end
+    end
     return do_advance(self, false, function(t)
         --- @cast t job.workflow.transition
         return t.to.type ~= M.state.types.FAILED
@@ -1160,6 +1209,18 @@ M.dau.DEFAULT_UPDATE_TYPE = "firmware"
 --- @field meta       job                            This job definitions' `job`
 M.job.definition = {}
 
+setmetatable(M.job.definition, {
+    __tostring = function(self)
+        local text = ("New Job definition version=%s, type(s)=%s, artifacts:\n")
+            :format(tostring(self.version), self:types())
+        for i, v in ipairs(self.artifacts or {}) do
+            text = text .. ("#%d %s v%s -> %s\n")
+                :format(i, tostring(v.name), tostring(v.version), tostring(v.uri))
+        end
+        return text
+    end
+})
+
 --- DeviceArtifactUpdate ― Artifacts Definition.
 --
 --- @class job.definition.artifact
@@ -1207,8 +1268,13 @@ function M.job.definition:update(chan)
             suricatta.notify.warn("Got bad JSON response from server: %q", tostring(data))
             return false
         end
+        definition_invalid = false
         if not self:validate(data.json_reply) then
-            return false
+            -- Retrying won't fix an invalid job definition, so give up,
+            -- keep the current one, and flag it to fail the job.
+            suricatta.notify.error("Got invalid job definition from server.")
+            definition_invalid = true
+            return true
         end
         local t = getmetatable(self)
         t.__index = data.json_reply
@@ -2148,6 +2214,64 @@ function M.suricatta_funcs.has_pending_action()
         M.job.status:set(j.status)
         if M.job:invalid() then
             return suricatta.status.NO_UPDATE_AVAILABLE
+        end
+    end
+
+    -- ────┤ Handle a changed job definition, if any ├────────────────
+    --
+    -- `job.status:set()` only marks a job definition as changed (see
+    -- `definition_changed`) as it may run on the progress reporting thread.
+    -- A job definition is acted upon in phases: DOWNLOAD, INSTALL, ACTIVATE.
+    -- Once a phase has started, the artifacts it downloaded or installed are
+    -- those of the previous job definition. Switching to the new definition
+    -- then would mix both: E.g., if wfx reports a change while INSTALLING,
+    -- the old artifacts are installed, and then ACTIVATE sees the new type
+    -- (firmware or dry-run), so it may activate (or not) an installation
+    -- the new job definition doesn't describe. Hence, a changed job definition
+    -- is only fetched if it hasn't been acted upon yet, else the job is failed.
+
+    --- Test whether the job's definition hasn't been acted upon yet, i.e.,
+    --- the job is in its workflow's first phase's initial state.
+    --- @return boolean
+    local function definition_unused()
+        local state = M.job.status.state
+        if state == M.state.dau.DOWNLOAD then
+            return true
+        end
+        -- Without a DOWNLOAD phase, the workflow starts with INSTALL.
+        return state == M.state.dau.INSTALL and not M.job.workflow.transitions[M.state.dau.DOWNLOAD]
+    end
+
+    if definition_changed ~= nil and definition_changed ~= M.job.id then
+        -- Stale marker of a previous, meanwhile terminated or replaced job.
+        definition_changed = nil
+    end
+    if definition_changed ~= nil then
+        local msg = "Job definition changed while being processed, terminating job."
+        if definition_unused() then
+            suricatta.notify.info("Job definition changed, getting new version from server...")
+            M.job.definition:update()
+            if not definition_invalid then
+                suricatta.notify.debug("%s", tostring(M.job.definition))
+                definition_changed = nil
+            end
+            msg = "Changed job definition is invalid, terminating job."
+        end
+        if definition_changed ~= nil then
+            suricatta.notify.error("%s", msg)
+            -- Note: There's no client transition to TERMINATED from a phase's
+            -- final state, e.g., DOWNLOADED or INSTALLED. Then, keep the marker,
+            -- don't advance, and retry once wfx moved the job to the next phase,
+            -- whose initial state has a transition to TERMINATED.
+            -- Note: `fail()` resets the persistent state if recorded on activation,
+            -- so that the device doesn't (test-)boot into this failed update.
+            if M.job.workflow:fail(M.job, msg) == M.transition.result.COMPLETED then
+                definition_changed = nil
+                suricatta.notify.info("Yielding to wfx.")
+                return suricatta.status.OK
+            end
+            suricatta.notify.warn("Cannot terminate job in state %s, retrying.", M.job.status.state)
+            return suricatta.status.EAGAIN
         end
     end
 
