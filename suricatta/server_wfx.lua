@@ -1599,9 +1599,11 @@ M.job.workflow.dispatch:set(
     M.state.dau.TERMINATED,
     --- @param  self      job.workflow.transition
     --- @param  job       job
+    --- @param  message?  string
+    --- @param  context?  string[]
     --- @return transition.result
-    function(self, job)
-        if not sync_job_status { self, job } then
+    function(self, job, message, context)
+        if not sync_job_status { self, job, message = message, context = context } then
             return M.transition.result.FAIL_YIELD
         end
         return M.transition.result.COMPLETED
@@ -1791,9 +1793,11 @@ M.job.workflow.dispatch:set(
     M.state.dau.TERMINATED,
     --- @param  self      job.workflow.transition
     --- @param  job       job
+    --- @param  message?  string
+    --- @param  context?  string[]
     --- @return transition.result
-    function(self, job)
-        if not sync_job_status { self, job } then
+    function(self, job, message, context)
+        if not sync_job_status { self, job, message = message, context = context } then
             return M.transition.result.FAIL_YIELD
         end
         return M.transition.result.COMPLETED
@@ -1949,9 +1953,11 @@ M.job.workflow.dispatch:set(
     M.state.dau.TERMINATED,
     --- @param  self      job.workflow.transition
     --- @param  job       job
+    --- @param  message?  string
+    --- @param  context?  string[]
     --- @return transition.result
-    function(self, job)
-        if not sync_job_status { self, job } then
+    function(self, job, message, context)
+        if not sync_job_status { self, job, message = message, context = context } then
             return M.transition.result.FAIL_YIELD
         end
         return M.transition.result.COMPLETED
