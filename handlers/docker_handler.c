@@ -157,7 +157,7 @@ static int docker_send_cmd_with_setup(struct img_type *img, void *data, docker_s
 		goto send_to_docker_exit;
 	}
 
-	buf = (char *)malloc(sb.st_size);
+	buf = (char *)malloc(sb.st_size + 1);
 	if (!buf) {
 		ERROR("OOM creating buffer for reading %s of %ld bytes",
 		      script, sb.st_size);
@@ -172,6 +172,7 @@ static int docker_send_cmd_with_setup(struct img_type *img, void *data, docker_s
 		result = -EFAULT;
 		goto send_to_docker_exit;
 	}
+	buf[n] = '\0';
 
 	/*
 	 * Check for a "name" properties - this is mandatory
