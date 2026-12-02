@@ -737,6 +737,31 @@ function M.job.status:set(status)
     return M.utils.table.merge(self, status) --[[@as job.status]]
 end
 
+--- Extract the well-formed known fields from a wfx job status (reply).
+--
+-- Only `state`, `progress`, `message`, and `definitionHash` are taken over.
+-- Absent or malformed `progress` and `message` are set `nil` so that
+-- `job.status:set()` retains the current values.
+--
+--- @param  reply  any          wfx job status (reply)
+--- @return job.status?         # Sanitized job status or `nil` if `reply` has no valid `state`
+function M.job.status.from_reply(reply)
+    if type(reply) ~= "table" or type(reply.state) ~= "string" then
+        return nil
+    end
+    local progress = reply.progress
+    if type(progress) ~= "number" or progress < 0 or progress > 100 then
+        progress = nil
+    end
+    --- @diagnostic disable-next-line: missing-fields
+    return {
+        state = reply.state,
+        progress = progress,
+        message = type(reply.message) == "string" and reply.message or nil,
+        definitionHash = reply.definitionHash,
+    }
+end
+
 --- @class retry_settings
 --- @field retries      number | nil  Number of (re-)tries
 --- @field retry_sleep  number | nil  Number of seconds between retries
@@ -776,8 +801,9 @@ function M.job.status:send(chan, retry)
         end
         suricatta.notify.debug("[%3s%%] %s", self.progress, self.message)
         suricatta.notify.progress(("[%3s%%] %s"):format(self.progress, self.message))
-        if not M.utils.table.is_empty((data or {}).json_reply or {}) then
-            self:set(data.json_reply)
+        local reply = M.job.status.from_reply((data or {}).json_reply)
+        if reply then
+            self:set(reply)
         end
         return true
     end))
@@ -2215,7 +2241,7 @@ function M.suricatta_funcs.has_pending_action()
         end
     else
         -- Sync the current job's status with wfx's view of it.
-        M.job.status:set(j.status)
+        M.job.status:set(M.job.status.from_reply(j.status) --[[@as job.status]])
         if M.job:invalid() then
             return suricatta.status.NO_UPDATE_AVAILABLE
         end
