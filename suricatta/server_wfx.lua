@@ -133,29 +133,6 @@ function M.utils.ripairs(tab)
     return rev_iter_ipairs, tab, #tab + 1
 end
 
---- ipairs() + filter iterator.
---
---- @param  tab  table             Table to iterate over
---- @param  fun  fun(any):boolean  Filter function; evaluates to `true` to filter out item
---- @return function               # The iterator function
---- @return table                  # The table tab
---- @return number                 # Array index
-function M.utils.ipairsf(tab, fun)
-    local function iter_ipairs(t, i)
-        while true do
-            i = i + 1
-            local v = t[i]
-            if v == nil then
-                return
-            end
-            if not fun(v) then
-                return i, v
-            end
-        end
-    end
-    return iter_ipairs, tab, 0
-end
-
 --- Merge two Key=Value Tables, leftwards.
 --
 -- Note: Does a deep copy to separate instances, in
@@ -667,7 +644,7 @@ function M.job.status:update_json_schema(oapispec)
     if M.utils.table.is_empty(spec) then
         -- ... and fall-back to OpenAPI v2 (Swagger)
         spec = (((oapispec or {}).definitions or {}).JobStatus or {}).properties or {}
-    end    
+    end
     if M.utils.table.is_empty(spec) then
         return false
     end
@@ -1681,7 +1658,7 @@ M.job.workflow.dispatch:set(
             for count, _ in ipairs(job.definition.artifacts) do
                 local file = ("%s%s_%d.swu"):format(suricatta.get_tmpdir(), job.id, count)
                 if not file_exists(file) then
-                    local msg = ("Artifact %d/%d not downloaded to '%s'.."):format(
+                    local msg = ("Artifact %d/%d not downloaded to '%s'."):format(
                         count,
                         #job.definition.artifacts,
                         file
@@ -1722,7 +1699,7 @@ M.job.workflow.dispatch:set(
             )
             local res, _, updatelog, response = suricatta.install({
                 channel = M.channel.main,
-                url = source_uri, 
+                url = source_uri,
                 dry_run = job.definition:is_dry_run()
             })
             if not M.utils.table.is_empty(response) then
