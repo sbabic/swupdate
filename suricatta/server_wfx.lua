@@ -1838,8 +1838,8 @@ M.job.workflow.dispatch:set(
                     return M.transition.result.FAIL_YIELD
                 end
             end
+            M.device.pstate = suricatta.pstate.INSTALLED
         end
-        M.device.pstate = suricatta.pstate.INSTALLED
 
         if not sync_job_status { self, job, message = "Set persistent state marker to INSTALLED." } then
             return M.transition.result.FAIL_YIELD
