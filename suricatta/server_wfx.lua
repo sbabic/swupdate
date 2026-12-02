@@ -531,9 +531,27 @@ function M.job:prepare()
     return self.definition:prepare() and self.workflow:prepare()
 end
 
---- Mark the job as invalid.
+--- Remove a job's (downloaded) artifact files, if any.
+--
+-- Remove stale artifacts on download/installation errors.
+--
+function M.job:remove_artifacts()
+    if type(self.id) ~= "string" or #self.id == 0 or has_posix_nonportable_chars(self.id) then
+        return
+    end
+    local artifacts = rawget(self, "definition") and self.definition.artifacts
+    if type(artifacts) ~= "table" then
+        return
+    end
+    for count, _ in ipairs(artifacts) do
+        os.remove(("%s%s_%d.swu"):format(suricatta.get_tmpdir(), self.id, count))
+    end
+end
+
+--- Mark the job as invalid, removing its artifact files, if any.
 function M.job:invalidate()
     if self.id and self.id ~= "0xDEAD1D" then
+        self:remove_artifacts()
         self.id = "0xDEAD1D"
     end
 end
@@ -1524,6 +1542,7 @@ M.job.workflow.dispatch:set(
             end
             if not res then
                 local msg = ("Error downloading artifact %d/%d."):format(count, #job.definition.artifacts)
+                job:remove_artifacts()
                 suricatta.notify.error(msg)
                 close_progress_channel()
                 return job.workflow:fail(
@@ -1663,7 +1682,8 @@ M.job.workflow.dispatch:set(
                         #job.definition.artifacts,
                         file
                     )
-                    suricatta.notify.error(msg)
+                    suricatta.notify.error("%s", msg)
+                    job:remove_artifacts()
                     return job.workflow:fail(job, msg)
                 end
             end
@@ -1714,6 +1734,7 @@ M.job.workflow.dispatch:set(
             os.remove(("%s%s_%d.swu"):format(suricatta.get_tmpdir(), job.id, count))
             if not res then
                 local msg = ("Error installing artifact %d/%d."):format(count, #job.definition.artifacts)
+                job:remove_artifacts()
                 suricatta.notify.error(msg)
                 close_progress_channel()
                 return job.workflow:fail(
