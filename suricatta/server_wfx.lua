@@ -494,6 +494,17 @@ M.job = setmetatable({}, {
             return setmetatable(tab, t)
         end
 
+        if type(wfx_job) ~= "table" then
+            suricatta.notify.error("Validation Error: Job is not a Table.")
+            return
+        end
+        for _, field in ipairs({ "status", "definition", "workflow" }) do
+            if type(wfx_job[field]) ~= "table" then
+                suricatta.notify.error("Validation Error: Job has no '%s' Table.", field)
+                return
+            end
+        end
+
         self.definition.meta = self
         self.status.meta = self
         self.workflow.meta = self
@@ -515,6 +526,10 @@ M.job = setmetatable({}, {
 --- @return boolean  # `true` if the job is valid, `false` otherwise
 function M.job:validate()
     local function validate_id()
+        if type(self.id) ~= "string" or #self.id == 0 then
+            suricatta.notify.error("Validation Error: Job has no ID.")
+            return false
+        end
         if self.clientId ~= M.device.id then
             suricatta.notify.error(
                 "Validation Error: Job's client ID (%s) doesn't match ours (%s).",
@@ -815,9 +830,20 @@ end
 --
 --- @return boolean  # `true` if the job's workflow is valid, `false` otherwise
 function M.job.workflow:validate()
-    for _, trans in ipairs(self.transitions) do
+    for _, key in ipairs({ "groups", "states", "transitions" }) do
+        -- If present, these must be Tables.
+        if self[key] ~= nil and type(self[key]) ~= "table" then
+            suricatta.notify.error("Validation Error: Workflow's '%s' is not a Table.", key)
+            return false
+        end
+    end
+    for _, trans in ipairs(self.transitions or {}) do
         -- Note: :validate() is called prior to :prepare(), so not augmented yet.
         --- @cast trans { [string]: string }
+        if type(trans) ~= "table" or type(trans.from) ~= "string" or type(trans.to) ~= "string" then
+            suricatta.notify.error("Validation Error: Transition has no source or target state name.")
+            return false
+        end
         if trans.eligible == M.transition.eligibles.CLIENT and not self.dispatch:get(trans.from, trans.to) then
             suricatta.notify.error(
                 "Validation Error: Transition execution function %s → %s not defined.",
@@ -838,6 +864,12 @@ end
 --- @param  self  job.workflow  This `job.workflow` instance
 --- @return boolean  # `true` if preparation succeeded, `false` otherwise
 function M.job.workflow:prepare()
+    local backing = getmetatable(self).__index
+    for _, key in ipairs({ "groups", "states", "transitions" }) do
+        if type(backing[key]) ~= "table" then
+            rawset(backing, key, {})
+        end
+    end
     local group_type = {}
     for _, n in ipairs(M.dau.wfx_group.failed) do
         group_type[n] = M.state.types.FAILED
@@ -848,23 +880,45 @@ function M.job.workflow:prepare()
 
     local state_group = {}
     for _, g in ipairs(self.groups or {}) do
-        for _, s in ipairs(g.states) do
+        if type(g) ~= "table" or type(g.name) ~= "string" then
+            suricatta.notify.error("Validation Error: A workflow group has no name.")
+            return false
+        end
+        for _, s in ipairs(type(g.states) == "table" and g.states or {}) do
             state_group[s] = g.name
         end
         self.groups[g.name] = g
     end
     for _, s in ipairs(self.states or {}) do
+        if type(s) ~= "table" or type(s.name) ~= "string" then
+            suricatta.notify.error("Validation Error: A workflow state has no name.")
+            return false
+        end
         s.group = state_group[s.name]
         s.type = group_type[s.group] or M.state.types.REGULAR
         self.states[s.name] = s
     end
 
     for i, t in ipairs(self.transitions or {}) do
+        --- @cast t job.workflow.transition
+        if not self.states[t.from] or not self.states[t.to] then
+            suricatta.notify.error(
+                "Validation Error: Transition %s → %s references an unknown state.",
+                tostring(t.from),
+                tostring(t.to)
+            )
+            return false
+        end
+        --- @diagnostic disable-next-line: param-type-mismatch
+        local transition_fn = self.dispatch:get(t.from, t.to)
+        --- @cast transition_fn dispatch_fn
+        --- @type job.workflow.transition
         local trans = {
             from = self.states[t.from],
             to = self.states[t.to],
+            description = t.description,
             eligible = t.eligible,
-            execute = self.dispatch:get(self.states[t.from].name, self.states[t.to].name),
+            execute = transition_fn,
         }
         self.transitions[i] = trans
         if trans.eligible == M.transition.eligibles.CLIENT then
