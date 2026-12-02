@@ -1476,6 +1476,17 @@ local function send_progress_activation_msg(job)
     suricatta.notify.progress(text)
 end
 
+--- Helper function to test whether a progress message is to be reported.
+--
+-- Note: SWUpdate core doesn't always set the progress message's source.
+--
+--- @param  message  suricatta.ipc.progress_msg  Progress message
+--- @return boolean                             # `true` if eligible, `false` otherwise
+local function is_eligible_progress_source(message)
+    return message.source == suricatta.ipc.sourcetype.SOURCE_SURICATTA
+        or message.source == suricatta.ipc.sourcetype.SOURCE_UNKNOWN
+end
+
 --- Helper function to set persistent bootloader state.
 --
 -- Storing the persistent state `pstate` is retried up to 3 times
@@ -1618,7 +1629,7 @@ M.job.workflow.dispatch:set(
     --- @param  message?  suricatta.ipc.progress_msg
     --- @return transition.result
     function(self, job, message)
-        if not message then
+        if message == nil then
             -- Called as "regular" transition in response to wfx query.
             -- This happens if:
             -- * DOWNLOADING → TERMINATED has failed or
@@ -1626,10 +1637,12 @@ M.job.workflow.dispatch:set(
             -- In both cases, terminate the update.
             return job.workflow:fail(job, "wfx sync has failed, terminating update.")
         end
+
         -- Called as progress reporting callback transition.
-        if not M.channel.progress or message.source ~= suricatta.ipc.sourcetype.SOURCE_SURICATTA then
+        if not M.channel.progress or not is_eligible_progress_source(message) then
             return M.transition.result.FAIL_YIELD
         end
+
         if message.status == suricatta.ipc.RECOVERY_STATUS.DOWNLOAD then
             if M.server.progress_rate_limited(message.dwl_percent, job.status.progress) then
                 return M.transition.result.COMPLETED
@@ -1812,7 +1825,7 @@ M.job.workflow.dispatch:set(
     --- @param  message?  suricatta.ipc.progress_msg
     --- @return transition.result
     function(self, job, message)
-        if not message then
+        if message == nil then
             -- Called as "regular" transition in response to wfx query.
             -- This happens if:
             -- * INSTALLING → TERMINATED has failed or
@@ -1821,7 +1834,7 @@ M.job.workflow.dispatch:set(
             return job.workflow:fail(job, "wfx sync has failed, terminating update.")
         end
 
-        if not M.channel.progress or message.source ~= suricatta.ipc.sourcetype.SOURCE_SURICATTA then
+        if not M.channel.progress or not is_eligible_progress_source(message) then
             return M.transition.result.FAIL_YIELD
         end
 
@@ -1969,9 +1982,13 @@ M.job.workflow.dispatch:set(
     M.state.dau.ACTIVATING,
     --- @param  self     job.workflow.transition
     --- @param  job      job
-    --- @param  pstate?  integer
+    --- @param  data?    integer|suricatta.ipc.progress_msg  Persistent state or progress message
     --- @return transition.result
-    function(self, job, pstate)
+    function(self, job, data)
+        if type(data) == "table" then
+            -- Don't report progress while activating
+            return M.transition.result.COMPLETED
+        end
         if not job.definition:is_firmware() then
             -- Called as "regular" transition in response to wfx query.
             -- This happens if the tail-call ACTIVATING → ACTIVATED has
@@ -1986,8 +2003,9 @@ M.job.workflow.dispatch:set(
             return job.workflow:call(M.state.dau.ACTIVATING, M.state.dau.ACTIVATED, job)
         end
 
+        --- @cast data integer?
         -- Refresh `pstate` if dispatched in response to wfx query.
-        M.device.pstate = pstate or suricatta.pstate.get()
+        M.device.pstate = data or suricatta.pstate.get()
 
         if M.device.pstate == suricatta.pstate.OK then
             local msg = "Persistent state is already set to OK. Finished update."
