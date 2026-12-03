@@ -927,8 +927,12 @@ void get_install_running_mode(char *buf, size_t len)
  */
 int get_install_info(char *buf, size_t len)
 {
+	if (!len)
+		return 0;
+
 	len = min(len - 1, strlen(inst.req.info));
-	strncpy(buf, inst.req.info, len);
+	memcpy(buf, inst.req.info, len);
+	buf[len] = '\0';
 
 	return len;
 }

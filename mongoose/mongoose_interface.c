@@ -604,8 +604,9 @@ static void *broadcast_progress_thread(void __attribute__ ((__unused__)) *data)
 
 	for (;;) {
 		struct progress_msg msg;
-		char str[512];
-		char escaped[512];
+		/* Escaping can double the info length; reserve room for the JSON wrapper. */
+		char escaped[2 * sizeof(msg.info)];
+		char str[sizeof(escaped) + 128];
 		int ret;
 
 		if (fd < 0)

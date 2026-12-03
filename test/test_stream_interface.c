@@ -32,6 +32,28 @@
 
 #include "swupdate_dict.h"
 
+/* A new upload must not retain error text from a previous update. */
+static void test_install_info_terminated(void **state)
+{
+	char buf[] = "previous update error";
+	const char filename[] = "firmware.swu";
+
+	(void)state;
+	strcpy(inst.req.info, filename);
+	assert_int_equal(get_install_info(buf, sizeof(buf)), strlen(filename));
+	assert_string_equal(buf, filename);
+
+	/* Truncation must terminate the string and preserve the next byte. */
+	assert_int_equal(get_install_info(buf, 5), 4);
+	assert_string_equal(buf, "firm");
+	assert_int_equal(buf[5], filename[5]);
+
+	/* A zero-sized buffer must remain untouched. */
+	assert_int_equal(get_install_info(buf, 0), 0);
+	assert_string_equal(buf, "firm");
+	inst.req.info[0] = '\0';
+}
+
 #if !defined(CONFIG_SIGNED_IMAGES) && !defined(CONFIG_ENCRYPTED_SW_DESCRIPTION)
 #define TEST_STREAM
 /* the SWUs in the tests install files with the rawfile handler */
@@ -575,6 +597,7 @@ static int stream_group_teardown(void **state)
 int main(void)
 {
 	static const struct CMUnitTest tests[] = {
+		cmocka_unit_test(test_install_info_terminated),
 #ifdef TEST_SWU
 		cmocka_unit_test(test_stream_extract),
 		cmocka_unit_test(test_stream_unknown_file),
@@ -600,8 +623,12 @@ int main(void)
 
 int main(void)
 {
-	/* signed or encrypted sw-description are not covered yet */
-	return 0;
+	/* Archive tests do not cover signed or encrypted sw-description yet. */
+	static const struct CMUnitTest tests[] = {
+		cmocka_unit_test(test_install_info_terminated),
+	};
+
+	return cmocka_run_group_tests(tests, NULL, NULL);
 }
 
 #endif
