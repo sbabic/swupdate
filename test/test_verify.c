@@ -185,6 +185,19 @@ static void test_verify_cms_init_missing_ca(void **state)
 	assert_null(config.dgst);
 }
 
+static void test_verify_cms_init_missing_crl(void **state)
+{
+	struct swupdate_cfg config;
+
+	(void)state;
+
+	memset(&config, 0, sizeof(config));
+	strlcpy(config.crlfname, DATADIR "no-such.crl.pem", sizeof(config.crlfname));
+	select_cms_provider(&config);
+	assert_int_not_equal(swupdate_dgst_init(&config, DATADIR "cms-ca.cert.pem"), 0);
+	assert_null(config.dgst);
+}
+
 #ifndef CONFIG_CMS_IGNORE_CERTIFICATE_PURPOSE
 /*
  * Verify with the code signing purpose a signature by a signer whose
@@ -248,6 +261,7 @@ int main(void)
 #endif
 		cmocka_unit_test(test_verify_cms_with_revoked_intermediate_crl_check_all),
 		cmocka_unit_test(test_verify_cms_init_missing_ca),
+		cmocka_unit_test(test_verify_cms_init_missing_crl),
 #ifndef CONFIG_CMS_IGNORE_CERTIFICATE_PURPOSE
 		cmocka_unit_test(test_verify_cms_codesign_keyusage),
 		cmocka_unit_test(test_verify_cms_codesign_keyusage_no_digitalsignature),

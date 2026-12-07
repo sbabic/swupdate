@@ -524,8 +524,10 @@ static int openssl_cms_dgst_init(struct swupdate_cfg *sw, const char *keyfile)
 	return 0;
 
 dgst_init_error:
-	if (dgst)
+	if (dgst) {
+		X509_STORE_free(dgst->certs);
 		free(dgst);
+	}
 
 	return ret;
 }
