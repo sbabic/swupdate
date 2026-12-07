@@ -388,16 +388,19 @@ static int verify_signer_certs(CMS_ContentInfo* cms, X509_STORE* store)
 	int i, valid_signers, needed_signers, ret = 1;
 	X509_STORE_CTX *ctx = X509_STORE_CTX_new();
 	STACK_OF(CMS_SignerInfo) *infos = CMS_get0_SignerInfos(cms);
-	STACK_OF(X509)* cms_certs = CMS_get1_certs(cms);
+	/* new stack with a reference to each certificate: freed at the end */
+	STACK_OF(X509) *cms_certs = CMS_get1_certs(cms);
+	/* untrusted certificates used to build the chain */
+	STACK_OF(X509) *untrusted = cms_certs;
 
 	if (!ctx) {
 		ERROR("Failed to allocate verification context");
-		return ret;
+		goto out;
 	}
 
 	if (infos == NULL || cms_certs == NULL) {
 		ERROR("Invalid CMS signed data payload");
-		return ret;
+		goto out;
 	}
 
 #if defined(CONFIG_CMS_IGNORE_ADDITIONAL_CERTS)
@@ -409,7 +412,7 @@ static int verify_signer_certs(CMS_ContentInfo* cms, X509_STORE* store)
 	 * besides the one in the trust store.
 	 */
 	needed_signers = sk_CMS_SignerInfo_num(infos);
-	cms_certs = NULL;
+	untrusted = NULL;
 #endif
 
 #if defined(CONFIG_CMS_SKIP_UNKNOWN_SIGNERS)
@@ -423,7 +426,7 @@ static int verify_signer_certs(CMS_ContentInfo* cms, X509_STORE* store)
 		X509 *signer = NULL;
 
 		CMS_SignerInfo_get0_algs(si, NULL, &signer, NULL, NULL);
-		if (!X509_STORE_CTX_init(ctx, store, signer, cms_certs)) {
+		if (!X509_STORE_CTX_init(ctx, store, signer, untrusted)) {
 			ERROR("Failed to initialize signer verification operation");
 			break;
 		}
@@ -444,6 +447,8 @@ static int verify_signer_certs(CMS_ContentInfo* cms, X509_STORE* store)
 		}
 	}
 
+out:
+	sk_X509_pop_free(cms_certs, X509_free);
 	X509_STORE_CTX_free(ctx);
 
 	return ret;
