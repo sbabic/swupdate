@@ -55,6 +55,16 @@ static inline uint32_t SSL_X509_get_extended_key_usage(X509 *x)
 #endif
 }
 
+/* KeyUsage bits, all bits set if the certificate has no KeyUsage */
+static inline uint32_t SSL_X509_get_key_usage(X509 *x)
+{
+#if OPENSSL_VERSION_NUMBER < 0x10100000L
+	return (x->ex_flags & EXFLAG_KUSAGE) ? x->ex_kusage : UINT32_MAX;
+#else
+	return X509_get_key_usage(x);
+#endif
+}
+
 #ifndef CONFIG_CMS_IGNORE_CERTIFICATE_PURPOSE
 static int check_code_sign(const X509_PURPOSE *xp, const X509 *crt, int ca)
 {
@@ -78,6 +88,13 @@ static int check_code_sign(const X509_PURPOSE *xp, const X509 *crt, int ca)
 		pt = X509_PURPOSE_get0(idx);
 		return pt->check_purpose(pt, x, ca);
 	}
+
+	/*
+	 * The signer must be allowed to sign: this purpose replaces the
+	 * check of OpenSSL, so a KeyUsage restriction must be enforced here.
+	 */
+	if (!(SSL_X509_get_key_usage(x) & KU_DIGITAL_SIGNATURE))
+		return 0;
 
 	return (ex_flags & EXFLAG_XKUSAGE) && (ex_xkusage & XKU_CODE_SIGN);
 }

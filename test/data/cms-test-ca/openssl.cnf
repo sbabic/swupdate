@@ -32,3 +32,14 @@ extendedKeyUsage = emailProtection
 [ intermediate_ca ]
 basicConstraints = critical,CA:true,pathlen:0
 keyUsage = critical,keyCertSign,cRLSign
+[ codesign_cert ]
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature
+extendedKeyUsage = codeSigning
+[ codesign_no_ds_cert ]
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,keyEncipherment
+extendedKeyUsage = codeSigning
+[ codesign_no_ku_cert ]
+basicConstraints = critical,CA:FALSE
+extendedKeyUsage = codeSigning

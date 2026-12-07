@@ -117,9 +117,14 @@ PREPARE_DATA:
 
 $(obj)/test_verify.o: PREPARE_DATA $(DATADIR)/signature $(DATADIR)/signing-pubkey.pem
 
+# CMS signers with extendedKeyUsage codeSigning: KeyUsage with
+# digitalSignature, KeyUsage without digitalSignature, no KeyUsage
+CMS_TEST_CODESIGN := codesign codesign_no_ds codesign_no_ku
+CMS_TEST_CODESIGN_SIGNATURES := $(foreach s,$(CMS_TEST_CODESIGN),$(DATADIR)/signature-$(s).cms)
+
 ifeq ($(CONFIG_SSL_IMPL_OPENSSL),y)
 ifeq ($(CONFIG_SIGALG_CMS),y)
-$(obj)/test_verify.o: $(DATADIR)/signature.cms $(DATADIR)/cms-ca.cert.pem $(DATADIR)/cms-ca.crl.pem $(DATADIR)/cms-ca.crl.der $(DATADIR)/cms-ca.crl.empty.pem $(DATADIR)/signature-chain.cms $(DATADIR)/cms-chain.crl.pem
+$(obj)/test_verify.o: $(DATADIR)/signature.cms $(DATADIR)/cms-ca.cert.pem $(DATADIR)/cms-ca.crl.pem $(DATADIR)/cms-ca.crl.der $(DATADIR)/cms-ca.crl.empty.pem $(DATADIR)/signature-chain.cms $(DATADIR)/cms-chain.crl.pem $(CMS_TEST_CODESIGN_SIGNATURES)
 endif
 endif
 
@@ -139,7 +144,7 @@ CMS_TEST_CA_DIR := $(DATADIR)/cms-test-ca
 CMS_TEST_CA_CONFIG := $(CMS_TEST_CA_DIR)/openssl.cnf
 CMS_TEST_INTERMEDIATE_CA_CONFIG := $(CMS_TEST_CA_DIR)/intermediate-openssl.cnf
 
-$(DATADIR)/signature.cms $(DATADIR)/cms-ca.cert.pem $(DATADIR)/cms-ca.crl.pem $(DATADIR)/cms-ca.crl.der $(DATADIR)/cms-ca.crl.empty.pem $(DATADIR)/signature-chain.cms $(DATADIR)/cms-chain.crl.pem &: $(DATADIR)/to-be-signed $(CMS_TEST_CA_CONFIG) $(CMS_TEST_INTERMEDIATE_CA_CONFIG) | PREPARE_DATA
+$(DATADIR)/signature.cms $(DATADIR)/cms-ca.cert.pem $(DATADIR)/cms-ca.crl.pem $(DATADIR)/cms-ca.crl.der $(DATADIR)/cms-ca.crl.empty.pem $(DATADIR)/signature-chain.cms $(DATADIR)/cms-chain.crl.pem $(CMS_TEST_CODESIGN_SIGNATURES) &: $(DATADIR)/to-be-signed $(CMS_TEST_CA_CONFIG) $(CMS_TEST_INTERMEDIATE_CA_CONFIG) | PREPARE_DATA
 	$(if $(Q),@echo "  GEN     CMS/CRL test data")
 	$(Q)mkdir -p $(CMS_TEST_CA_DIR)
 	$(Q)find $(CMS_TEST_CA_DIR) -mindepth 1 ! -name openssl.cnf ! -name intermediate-openssl.cnf -exec rm -rf {} +
@@ -180,6 +185,17 @@ $(DATADIR)/signature.cms $(DATADIR)/cms-ca.cert.pem $(DATADIR)/cms-ca.crl.pem $(
 	$(Q)openssl cms -sign -in $(DATADIR)/to-be-signed -out $(DATADIR)/signature-chain.cms \
 		-signer $(DATADIR)/cms-chain-signer.cert.pem -inkey $(DATADIR)/cms-chain-signer.key.pem \
 		-certfile $(DATADIR)/cms-intermediate.cert.pem -outform DER -nosmimecap -binary > /dev/null 2>&1
+	$(Q)for s in $(CMS_TEST_CODESIGN); do \
+		openssl req -new -newkey rsa:2048 -nodes \
+			-keyout $(DATADIR)/cms-$$s.key.pem -out $(DATADIR)/cms-$$s.csr.pem \
+			-subj "/CN=SWUpdate Test Signer $$s" > /dev/null 2>&1 && \
+		openssl ca -batch -config $(CMS_TEST_CA_CONFIG) -extensions $${s}_cert \
+			-in $(DATADIR)/cms-$$s.csr.pem -out $(DATADIR)/cms-$$s.cert.pem \
+			-days 365 > /dev/null 2>&1 && \
+		openssl cms -sign -in $(DATADIR)/to-be-signed -out $(DATADIR)/signature-$$s.cms \
+			-signer $(DATADIR)/cms-$$s.cert.pem -inkey $(DATADIR)/cms-$$s.key.pem \
+			-outform DER -nosmimecap -binary > /dev/null 2>&1 || exit 1; \
+	done
 	$(Q)openssl ca -gencrl -config $(CMS_TEST_CA_CONFIG) \
 		-out $(DATADIR)/cms-ca.crl.empty.pem > /dev/null 2>&1
 	$(Q)openssl ca -gencrl -config $(CMS_TEST_INTERMEDIATE_CA_CONFIG) \

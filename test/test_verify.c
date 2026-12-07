@@ -168,6 +168,51 @@ static void test_verify_cms_with_revoked_intermediate_crl_check_all(void **state
 		DATADIR "to-be-signed", NULL);
 	assert_int_not_equal(error, 0);
 }
+
+#ifndef CONFIG_CMS_IGNORE_CERTIFICATE_PURPOSE
+/*
+ * Verify with the code signing purpose a signature by a signer whose
+ * extendedKeyUsage is codeSigning, see CMS_TEST_CODESIGN in test/Makefile
+ */
+static int verify_codesign(const char *signature)
+{
+	int error;
+	struct swupdate_cfg config;
+
+	memset(&config, 0, sizeof(config));
+	select_cms_provider(&config);
+	config.cert_purpose = CERT_PURPOSE_CODE_SIGN;
+	error = swupdate_dgst_init(&config, DATADIR "cms-ca.cert.pem");
+	assert_int_equal(error, 0);
+
+	return swupdate_verify_file(config.dgst, signature,
+		DATADIR "to-be-signed", NULL);
+}
+
+static void test_verify_cms_codesign_keyusage(void **state)
+{
+	(void)state;
+
+	/* KeyUsage allows digitalSignature */
+	assert_int_equal(verify_codesign(DATADIR "signature-codesign.cms"), 0);
+}
+
+static void test_verify_cms_codesign_keyusage_no_digitalsignature(void **state)
+{
+	(void)state;
+
+	/* KeyUsage present, digitalSignature not allowed */
+	assert_int_not_equal(verify_codesign(DATADIR "signature-codesign_no_ds.cms"), 0);
+}
+
+static void test_verify_cms_codesign_no_keyusage(void **state)
+{
+	(void)state;
+
+	/* no KeyUsage: not restricted */
+	assert_int_equal(verify_codesign(DATADIR "signature-codesign_no_ku.cms"), 0);
+}
+#endif
 #endif
 
 int main(void)
@@ -186,6 +231,11 @@ int main(void)
 		cmocka_unit_test(test_verify_cms_with_revoked_intermediate_crl_default),
 #endif
 		cmocka_unit_test(test_verify_cms_with_revoked_intermediate_crl_check_all),
+#ifndef CONFIG_CMS_IGNORE_CERTIFICATE_PURPOSE
+		cmocka_unit_test(test_verify_cms_codesign_keyusage),
+		cmocka_unit_test(test_verify_cms_codesign_keyusage_no_digitalsignature),
+		cmocka_unit_test(test_verify_cms_codesign_no_keyusage),
+#endif
 #endif
 	};
 	return cmocka_run_group_tests_name("verify", verify_tests, NULL, NULL);
