@@ -169,6 +169,22 @@ static void test_verify_cms_with_revoked_intermediate_crl_check_all(void **state
 	assert_int_not_equal(error, 0);
 }
 
+/*
+ * Initialization errors must release what was allocated so far (checked
+ * when the tests run with a leak checker)
+ */
+static void test_verify_cms_init_missing_ca(void **state)
+{
+	struct swupdate_cfg config;
+
+	(void)state;
+
+	memset(&config, 0, sizeof(config));
+	select_cms_provider(&config);
+	assert_int_not_equal(swupdate_dgst_init(&config, DATADIR "no-such-ca.cert.pem"), 0);
+	assert_null(config.dgst);
+}
+
 #ifndef CONFIG_CMS_IGNORE_CERTIFICATE_PURPOSE
 /*
  * Verify with the code signing purpose a signature by a signer whose
@@ -231,6 +247,7 @@ int main(void)
 		cmocka_unit_test(test_verify_cms_with_revoked_intermediate_crl_default),
 #endif
 		cmocka_unit_test(test_verify_cms_with_revoked_intermediate_crl_check_all),
+		cmocka_unit_test(test_verify_cms_init_missing_ca),
 #ifndef CONFIG_CMS_IGNORE_CERTIFICATE_PURPOSE
 		cmocka_unit_test(test_verify_cms_codesign_keyusage),
 		cmocka_unit_test(test_verify_cms_codesign_keyusage_no_digitalsignature),

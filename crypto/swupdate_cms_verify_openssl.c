@@ -140,28 +140,30 @@ static X509_STORE *load_cert_chain(const char *file)
 	BIO *castore_bio = BIO_new_file(file, "r");
 	if (!castore_bio) {
 		TRACE("failed: BIO_new_file(%s)", file);
+		X509_STORE_free(castore);
 		return NULL;
 	}
 
 	int crt_count = 0;
-	X509 *crt = NULL;
-	do {
-		crt = PEM_read_bio_X509(castore_bio, NULL, 0, NULL);
-		if (crt) {
-			crt_count++;
-			char *subj = X509_NAME_oneline(X509_get_subject_name(crt), NULL, 0);
-			char *issuer = X509_NAME_oneline(X509_get_issuer_name(crt), NULL, 0);
-			TRACE("Read PEM #%d: %s %s", crt_count, issuer, subj);
-			free(subj);
-			free(issuer);
-			if (X509_STORE_add_cert(castore, crt) == 0) {
-				TRACE("Adding certificate to X509_STORE failed");
-				BIO_free(castore_bio);
-				X509_STORE_free(castore);
-				return NULL;
-			}
+	X509 *crt;
+	while ((crt = PEM_read_bio_X509(castore_bio, NULL, 0, NULL)) != NULL) {
+		crt_count++;
+		char *subj = X509_NAME_oneline(X509_get_subject_name(crt), NULL, 0);
+		char *issuer = X509_NAME_oneline(X509_get_issuer_name(crt), NULL, 0);
+		TRACE("Read PEM #%d: %s %s", crt_count, issuer, subj);
+		OPENSSL_free(subj);
+		OPENSSL_free(issuer);
+
+		/* the store takes its own reference */
+		int added = X509_STORE_add_cert(castore, crt);
+		X509_free(crt);
+		if (!added) {
+			TRACE("Adding certificate to X509_STORE failed");
+			BIO_free(castore_bio);
+			X509_STORE_free(castore);
+			return NULL;
 		}
-	} while (crt);
+	}
 	BIO_free(castore_bio);
 
 	if (crt_count == 0) {
