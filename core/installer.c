@@ -367,7 +367,7 @@ int install_single_image(struct img_type *img, bool dry_run)
 		if (strlen(img->lua_fcn_post)) {
 			ret = lua_parser_fn(img->L, img->lua_fcn_post, img);
 			if (ret) {
-				TRACE("Post-install function %s for %s fails !",
+				ERROR("Post-install function %s for %s fails !",
 				      img->lua_fcn_post,
 				      hnd->desc);
 				ret = -1;
