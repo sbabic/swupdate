@@ -17,7 +17,6 @@
 #include <ctype.h>
 #include <errno.h>
 #include <time.h>
-#include <sys/random.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,6 +26,22 @@
 #include <stdbool.h>
 
 #include <getopt.h>
+
+/*
+ * getrandom() and <sys/random.h> are only available since glibc 2.25:
+ * read /dev/urandom with older versions.
+ */
+#if defined(__GLIBC__) && !defined(__UCLIBC__)
+#if !__GLIBC_PREREQ(2, 25)
+#define NO_GETRANDOM
+#endif
+#endif
+
+#ifdef NO_GETRANDOM
+#include <fcntl.h>
+#else
+#include <sys/random.h>
+#endif
 
 #include <network_ipc.h>
 #include <webserver_interface.h>
@@ -245,6 +260,42 @@ static bool digest_nonce_expired(const struct digest_nonce *n, time_t now)
 }
 
 /*
+ * Fill buf with random bytes from the kernel. Return 0 on success,
+ * -1 if not enough random bytes can be read.
+ */
+static int get_random_bytes(void *buf, size_t len)
+{
+	unsigned char *p = buf;
+	ssize_t n;
+#ifdef NO_GETRANDOM
+	int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+
+	if (fd < 0)
+		return -1;
+#endif
+
+	while (len > 0) {
+#ifdef NO_GETRANDOM
+		n = read(fd, p, len);
+#else
+		n = getrandom(p, len, 0);
+#endif
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0)
+			break;
+		p += n;
+		len -= (size_t)n;
+	}
+
+#ifdef NO_GETRANDOM
+	close(fd);
+#endif
+
+	return len == 0 ? 0 : -1;
+}
+
+/*
  * Create a new random nonce, reusing a free or expired slot,
  * or the oldest one if the table is full.
  */
@@ -266,7 +317,7 @@ static const char *digest_nonce_new(void)
 			slot = n;
 	}
 
-	if (getrandom(rnd, sizeof(rnd), 0) != (ssize_t)sizeof(rnd)) {
+	if (get_random_bytes(rnd, sizeof(rnd)) < 0) {
 		ERROR("Cannot generate nonce for digest authentication");
 		return NULL;
 	}
