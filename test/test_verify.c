@@ -29,6 +29,7 @@
 
 #define DATADIR "test/data/"
 
+#if defined(CONFIG_SIGALG_RAWRSA)
 static void test_verify_pkcs15(void **state)
 {
 	int error;
@@ -44,6 +45,7 @@ static void test_verify_pkcs15(void **state)
 		DATADIR "to-be-signed", NULL);
 	assert_int_equal(error, 0);
 }
+#endif
 
 #if defined(CONFIG_SIGALG_CMS) && defined(CONFIG_SSL_IMPL_OPENSSL)
 /*
@@ -128,6 +130,7 @@ static void test_verify_cms_with_nonrevoked_crl(void **state)
 	assert_int_equal(error, 0);
 }
 
+#if !defined(CONFIG_CMS_IGNORE_ADDITIONAL_CERTS)
 static void test_verify_cms_with_revoked_intermediate_crl_default(void **state)
 {
 	int error;
@@ -145,6 +148,7 @@ static void test_verify_cms_with_revoked_intermediate_crl_default(void **state)
 		DATADIR "to-be-signed", NULL);
 	assert_int_equal(error, 0);
 }
+#endif
 
 static void test_verify_cms_with_revoked_intermediate_crl_check_all(void **state)
 {
@@ -170,13 +174,17 @@ int main(void)
 {
 	swupdate_crypto_init();
 	static const struct CMUnitTest verify_tests[] = {
+#if defined(CONFIG_SIGALG_RAWRSA)
 		cmocka_unit_test(test_verify_pkcs15),
+#endif
 #if defined(CONFIG_SIGALG_CMS) && defined(CONFIG_SSL_IMPL_OPENSSL)
 		cmocka_unit_test(test_verify_cms_without_crl),
 		cmocka_unit_test(test_verify_cms_with_revoked_signer_crl),
 		cmocka_unit_test(test_verify_cms_with_revoked_signer_der_crl),
 		cmocka_unit_test(test_verify_cms_with_nonrevoked_crl),
+#if !defined(CONFIG_CMS_IGNORE_ADDITIONAL_CERTS)
 		cmocka_unit_test(test_verify_cms_with_revoked_intermediate_crl_default),
+#endif
 		cmocka_unit_test(test_verify_cms_with_revoked_intermediate_crl_check_all),
 #endif
 	};
