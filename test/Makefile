@@ -123,18 +123,15 @@ $(obj)/test_verify.o: $(DATADIR)/signature.cms $(DATADIR)/cms-ca.cert.pem $(DATA
 endif
 endif
 
-.INTERMEDIATE: $(DATADIR)/signature
 $(DATADIR)/signature: $(DATADIR)/to-be-signed $(DATADIR)/signing-secret.pem
 	$(if $(Q),@echo "  SIGN    $@")
 	$(Q)openssl dgst -sha256 -sign $(DATADIR)/signing-secret.pem $(DATADIR)/to-be-signed > $@
 
-.INTERMEDIATE: $(DATADIR)/signing-pubkey.pem
 $(DATADIR)/signing-pubkey.pem: $(DATADIR)/signing-secret.pem
 	$(if $(Q),@echo "  EXPORT  $@")
 	$(Q)openssl rsa -in $< -out $@ -outform PEM -pubout 2>/dev/null
 
-.INTERMEDIATE: $(DATADIR)/signing-secret.pem
-$(DATADIR)/signing-secret.pem:
+$(DATADIR)/signing-secret.pem: FORCE
 	$(if $(Q),@echo "  GEN     $@")
 	$(Q)openssl genrsa -out $@ 2>/dev/null
 
