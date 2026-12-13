@@ -709,8 +709,8 @@ static void test_copyfile_lz4(void **state)
 #ifdef TEST_ENCRYPTION
 #define IVT "0102030405060708090a0b0c0d0e0f10"
 
-static size_t encrypt(const unsigned char *in, size_t len, const char *key_ascii,
-		      unsigned char *out)
+static size_t encrypt_buffer(const unsigned char *in, size_t len, const char *key_ascii,
+			     unsigned char *out)
 {
 	unsigned char key[32], iv[16];
 	size_t keylen = strlen(key_ascii) / 2;
@@ -762,7 +762,7 @@ static void test_copyfile_encrypted(void **state)
 
 	assert_non_null(c);
 	for (unsigned int i = 0; i < ARRAY_SIZE(keys); i++) {
-		clen = encrypt(data, DATA_SIZE, keys[i], c);
+		clen = encrypt_buffer(data, DATA_SIZE, keys[i], c);
 		/* the hash is computed on the encrypted artifact */
 		sha256(c, clen, hash);
 		assert_int_equal(copy_encrypted(c, clen, keys[i], IVT, COMPRESSED_FALSE, hash, &s), 0);
@@ -772,7 +772,7 @@ static void test_copyfile_encrypted(void **state)
 	}
 
 	/* wrong key: the padding is wrong */
-	clen = encrypt(data, DATA_SIZE, keys[2], c);
+	clen = encrypt_buffer(data, DATA_SIZE, keys[2], c);
 	assert_true(copy_encrypted(c, clen, keys[0], IVT, COMPRESSED_FALSE, NULL, &s) < 0);
 	sink_free(&s);
 
@@ -814,7 +814,7 @@ static void test_copyfile_encrypted_compressed(void **state)
 	/* compressed first, then encrypted */
 	zlen = ZSTD_compress(z, cap, data, DATA_SIZE, 3);
 	assert_false(ZSTD_isError(zlen));
-	clen = encrypt(z, zlen, key, c);
+	clen = encrypt_buffer(z, zlen, key, c);
 	sha256(c, clen, hash);
 	assert_int_equal(copy_encrypted(c, clen, key, IVT, COMPRESSED_ZSTD, hash, &s), 0);
 	assert_int_equal(s.len, DATA_SIZE);
