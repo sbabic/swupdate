@@ -1335,6 +1335,7 @@ int parse_json(struct swupdate_cfg *swcfg, const char *filename, char **error)
 	}
 
 	if (!get_common_fields(p, cfg, swcfg)) {
+		json_object_put(cfg);
 		free(string);
 		return -1;
 	}
