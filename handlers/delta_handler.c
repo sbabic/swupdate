@@ -43,6 +43,8 @@
 #include "zchunk_range.h"
 #include "handler_helpers.h"
 #include "swupdate_image.h"
+#include "swupdate_crypto.h"
+#include "cpiohdr.h"		/* fill_buffer() */
 
 #define DEFAULT_MAX_RANGES	10	/* Apache has default = 200 */
 /*
@@ -100,6 +102,7 @@ struct hnd_priv {
 	/* Attributes retrieved from sw-descritpion */
 	char *url;			/* URL to get full ZCK file */
 	char *srcdev;			/* device as source for comparison */
+	bool resume;			/* reuse chunks left on device by an interrupted update */
 	char *chainhandler;		/* Handler to pass the decompressed image */
 	struct chain_handler_data chain_handler_data;
 	zck_log_type zckloglevel;	/* if found, set log level for ZCK to this */
@@ -309,8 +312,9 @@ static multipart_parser_settings multipart_callbacks = {
  * Debug function to output all chunks and show if the chunk
  * can be copied from current software or must be downloaded
  */
-static size_t get_total_size(zckCtx *zck, struct hnd_priv *priv) {
+static size_t get_total_size(zckCtx *zck, zckChunk *first, struct hnd_priv *priv) {
 	zckChunk *iter = zck_get_first_chunk(zck);
+	bool resumed = iter != first;
 	size_t pos = 0;
 	priv->bytes_to_be_reused = 0;
 	priv->bytes_to_download = 0;
@@ -319,6 +323,8 @@ static size_t get_total_size(zckCtx *zck, struct hnd_priv *priv) {
 			(((int)zck_get_chunk_digest_size(zck) * 2) - (int)strlen("HASH")), ' '
 		);
 	while (iter) {
+		if (iter == first)
+			resumed = false;
 		if (priv->debugchunks)
 			TRACE("%12zd %s %s %12zd %12zd %12zu %12zd",
 				zck_get_chunk_number(iter),
@@ -330,9 +336,9 @@ static size_t get_total_size(zckCtx *zck, struct hnd_priv *priv) {
 				zck_get_chunk_comp_size(iter));
 
 		pos += zck_get_chunk_size(iter);
-		if (!zck_get_chunk_valid(iter)) {
+		if (!resumed && !zck_get_chunk_valid(iter)) {
 			priv->bytes_to_download += zck_get_chunk_comp_size(iter);
-		} else {
+		} else if (!resumed) {
 			priv->bytes_to_be_reused += zck_get_chunk_size(iter);
 		}
 		iter = zck_get_next_chunk(iter);
@@ -403,6 +409,14 @@ static int delta_retrieve_attributes(struct img_type *img, struct hnd_priv *priv
 		ERROR("Wrong Attributes in sw-description: url=%s source=%s, handler=%s",
 			priv->url, priv->srcdev, priv->chainhandler);
 		return -EINVAL;
+	}
+
+	if (strtobool(dict_get_value(&img->properties, "resume"))) {
+		if (!strcmp(priv->chainhandler, "raw"))
+			priv->resume = true;
+		else
+			WARN("resume requires chain = raw, %s is not resumed",
+			     priv->chainhandler);
 	}
 
 	errno = 0;
@@ -1063,6 +1077,88 @@ static bool copy_existing_chunks(zckChunk **dstChunk, struct hnd_priv *priv)
 	return true;
 }
 
+/*
+ * Chunks are written in order, so an interrupted update leaves a prefix
+ * of the new image on the destination. Return the size of the prefix up
+ * to the first chunk that does not match; the chained handler skips it,
+ * the rest is taken from source and network.
+ */
+static size_t find_resumed_chunks(zckChunk **dstChunk, int fd,
+				  struct hnd_priv *priv, const char *device)
+{
+	unsigned char hash[SHA256_HASH_LENGTH];
+	unsigned char md[SHA256_HASH_LENGTH];
+	unsigned int md_len;
+	size_t resumed = 0;
+	bool match = true;
+	ssize_t maxlen = 0;
+	unsigned char *buf;
+
+	if (fd < 0)
+		return 0;
+
+	for (zckChunk *c = *dstChunk; c; c = zck_get_next_chunk(c))
+		maxlen = max(maxlen, zck_get_chunk_size(c));
+	if (!maxlen)
+		return 0;
+	buf = malloc(maxlen);
+	if (!buf) {
+		WARN("OOM allocating chunk buffer %zd, no chunks are resumed", maxlen);
+		return 0;
+	}
+
+	while (*dstChunk && match) {
+		ssize_t len = zck_get_chunk_size(*dstChunk);
+		char *sha;
+		void *dgst;
+
+		if (!len) {
+			*dstChunk = zck_get_next_chunk(*dstChunk);
+			continue;
+		}
+		if (len < 0) {
+			WARN("Invalid size for chunk %zd, stop resuming",
+			     zck_get_chunk_number(*dstChunk));
+			break;
+		}
+		sha = zck_get_chunk_digest_uncompressed(*dstChunk);
+		dgst = swupdate_HASH_init(SHA_DEFAULT);
+		if (!sha || !dgst || ascii_to_hash(hash, sha)) {
+			TRACE("No digest for chunk %zd, stop resuming",
+			      zck_get_chunk_number(*dstChunk));
+			match = false;
+		} else if (fill_buffer(fd, buf, len) != (int)len) {
+			TRACE("Cannot read chunk %zd from %s, stop resuming",
+			      zck_get_chunk_number(*dstChunk), device);
+			match = false;
+		} else if (swupdate_HASH_update(dgst, buf, len) ||
+			   swupdate_HASH_final(dgst, md, &md_len) ||
+			   md_len != SHA256_HASH_LENGTH) {
+			TRACE("Cannot hash chunk %zd, stop resuming",
+			      zck_get_chunk_number(*dstChunk));
+			match = false;
+		} else if (swupdate_HASH_compare(hash, md)) {
+			TRACE("Chunk %zd does not match, stop resuming",
+			      zck_get_chunk_number(*dstChunk));
+			match = false;
+		}
+		if (dgst)
+			swupdate_HASH_cleanup(dgst);
+		free(sha);
+		if (match) {
+			if (priv->debugchunks)
+				TRACE("Resuming chunk %zd, size %zd",
+				      zck_get_chunk_number(*dstChunk), len);
+			resumed += len;
+			*dstChunk = zck_get_next_chunk(*dstChunk);
+		}
+	}
+	free(buf);
+
+	INFO("Resumed %zu bytes from %s", resumed, device);
+	return resumed;
+}
+
 #define PIPE_READ  0
 #define PIPE_WRITE 1
 /*
@@ -1073,7 +1169,7 @@ static int install_delta(struct img_type *img,
 {
 	struct hnd_priv *priv;
 	int ret = -1;
-	int dst_fd = -1, in_fd = -1, mem_fd = -1;
+	int dst_fd = -1, in_fd = -1, mem_fd = -1, resume_fd = -1;
 	zckChunk *iter;
 	zckCtx *zckSrc = NULL, *zckDst = NULL;
 	char *FIFO = NULL;
@@ -1164,6 +1260,20 @@ static int install_delta(struct img_type *img,
 	if(in_fd < 0) {
 		ERROR("Unable to open Source : %s for reading", priv->srcdev);
 		goto cleanup;
+	}
+
+	if (priv->resume) {
+		resume_fd = open(img->device, O_RDONLY);
+		if (resume_fd >= 0 && lseek(resume_fd, img->seek, SEEK_SET) < 0) {
+			int err = errno;
+
+			close(resume_fd);
+			resume_fd = -1;
+			errno = err;
+		}
+		if (resume_fd < 0)
+			WARN("Unable to read %s, no chunks are resumed: %s",
+			     img->device, strerror(errno));
 	}
 
 	/*
@@ -1261,7 +1371,9 @@ static int install_delta(struct img_type *img,
 		zck_find_matching_chunks(zckSrc, zckDst);
 	}
 
-	size_t uncompressed_size = get_total_size(zckDst, priv);
+	iter = zck_get_first_chunk(zckDst);
+	size_t resumed = find_resumed_chunks(&iter, resume_fd, priv, img->device);
+	size_t uncompressed_size = get_total_size(zckDst, iter, priv);
 	INFO("Size of artifact to be installed : %zu", uncompressed_size);
 
 	/*
@@ -1282,6 +1394,9 @@ static int install_delta(struct img_type *img,
 	/* zchunk files are not encrypted, CBC is not suitable for range download */
 	priv_hnd->img.is_encrypted = false;
 
+	priv_hnd->img.seek += resumed;
+	priv_hnd->img.size -= resumed;
+
 	signal(SIGPIPE, SIG_IGN);
 
 	chain_handler_thread_id = start_thread(chain_handler_thread, priv_hnd);
@@ -1291,7 +1406,6 @@ static int install_delta(struct img_type *img,
 
 	ret = 0;
 
-	iter = zck_get_first_chunk(zckDst);
 	bool success = true;
 	priv->tgt = zckDst;
 	priv->fdsrc = in_fd;
@@ -1334,6 +1448,7 @@ cleanup:
 	if (zckDst) zck_free(&zckDst);
 	if (dst_fd >= 0) close(dst_fd);
 	if (in_fd >= 0) close(in_fd);
+	if (resume_fd >= 0) close(resume_fd);
 	if (mem_fd >= 0) close(mem_fd);
 	if (FIFO) {
 		unlink(FIFO);
