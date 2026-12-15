@@ -246,7 +246,6 @@ static void test_verify_cms_codesign_no_keyusage(void **state)
 
 int main(void)
 {
-	swupdate_crypto_init();
 	static const struct CMUnitTest verify_tests[] = {
 #if defined(CONFIG_SIGALG_RAWRSA)
 		cmocka_unit_test(test_verify_pkcs15),

@@ -1050,8 +1050,6 @@ int main(int argc, char **argv)
 	}
 #endif
 
-	swupdate_crypto_init();
-
 	if (strlen(swcfg.hash_provider)) {
 		if (set_HASHlib(swcfg.hash_provider)) {
 			ERROR("HASH provider %s cannot be set", swcfg.hash_provider);
