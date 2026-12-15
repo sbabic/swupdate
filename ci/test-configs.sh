@@ -10,17 +10,137 @@
 # SPDX-License-Identifier:	GPL-2.0-only
 set -eu
 
-BUILD_DIR=$(mktemp --directory)
+usage() {
+    cat <<EOF
+Usage: $0 [-k] [-l <logdir>] [config ...]
 
-find configs -type f | while read -r fname; do
+Build every configuration in configs/ and run the tests, then build
+the documentation. Without options, stop at the first error.
+
+  -k          keep going after an error, and print a summary with the
+              result of the build, the number of compiler warnings and
+              the result of the tests for each configuration
+  -l <logdir> with -k, store the logs in <logdir> (default: a temporary
+              directory)
+  config      test only these configurations, for example
+              "delta" or "configs/delta_defconfig"; the documentation
+              is not built
+EOF
+    exit 1
+}
+
+KEEP_GOING=
+LOG_DIR=
+while getopts "kl:h" opt; do
+    case $opt in
+    k) KEEP_GOING=1 ;;
+    l) LOG_DIR=$OPTARG ;;
+    *) usage ;;
+    esac
+done
+shift $((OPTIND - 1))
+
+BUILD_DIR=$(mktemp --directory)
+trap 'rm -rf "${BUILD_DIR}"' EXIT
+
+list_configs() {
+    if [ $# -eq 0 ]; then
+        find configs -type f | sort
+        return
+    fi
+    for c in "$@"; do
+        c=$(basename "$c")
+        c=${c%_defconfig}
+        if [ ! -f "configs/${c}_defconfig" ]; then
+            echo "configs/${c}_defconfig not found" >&2
+            exit 1
+        fi
+        echo "configs/${c}_defconfig"
+    done
+}
+
+CONFIGS=$(list_configs "$@")
+
+if [ -z "${KEEP_GOING}" ]; then
+    for fname in ${CONFIGS}; do
+        echo "*** Testing config: $fname"
+        rm -rf "${BUILD_DIR}"
+        mkdir -p "${BUILD_DIR}"
+        make O="${BUILD_DIR}" "$(basename "$fname")"
+        make O="${BUILD_DIR}" "-j$(nproc)"
+        make O="${BUILD_DIR}" tests
+    done
+
+    # Build doc, out of tree: an in-tree build breaks later O= builds
+    if [ $# -eq 0 ]; then
+        rm -rf "${BUILD_DIR}"
+        mkdir -p "${BUILD_DIR}"
+        make O="${BUILD_DIR}" html
+    fi
+    exit 0
+fi
+
+# -k: run each step, record its result and go on
+if [ -z "${LOG_DIR}" ]; then
+    LOG_DIR=$(mktemp --directory)
+fi
+mkdir -p "${LOG_DIR}"
+SUMMARY="${LOG_DIR}/summary.txt"
+
+# step <log> <command...>: run a command, its output in <log>; print "ok" or "FAIL"
+step() {
+    log=$1
+    shift
+    if "$@" > "${log}" 2>&1; then
+        echo ok
+    else
+        echo FAIL
+    fi
+}
+
+printf '%-26s %-6s %-9s %-11s %-6s %-6s\n' \
+    config build warnings acceptance ok notok > "${SUMMARY}"
+
+for fname in ${CONFIGS}; do
+    cfg=$(basename "$fname")
+    name=${cfg%_defconfig}
     echo "*** Testing config: $fname"
     rm -rf "${BUILD_DIR}"
     mkdir -p "${BUILD_DIR}"
-    make O="${BUILD_DIR}" "$(basename "$fname")"
-    make O="${BUILD_DIR}" "-j$(nproc)"
-    make O="${BUILD_DIR}" tests
+
+    build=$(step "${LOG_DIR}/${name}.build.log" \
+        sh -c "make O='${BUILD_DIR}' '${cfg}' && make O='${BUILD_DIR}' -j$(nproc)")
+    warnings=$(grep -c 'warning:' "${LOG_DIR}/${name}.build.log" || true)
+    accept=-
+    ok=-
+    notok=-
+    if [ "${build}" = ok ]; then
+        accept=$(step "${LOG_DIR}/${name}.acceptance.log" \
+            make O="${BUILD_DIR}" acceptance-tests)
+        unit=$(step "${LOG_DIR}/${name}.test.log" make O="${BUILD_DIR}" test)
+        ok=$(grep -c '^ok' "${LOG_DIR}/${name}.test.log" || true)
+        notok=$(grep -c '^not ok' "${LOG_DIR}/${name}.test.log" || true)
+        # a failure without a "not ok" line (e.g. a test does not link)
+        [ "${unit}" = FAIL ] && [ "${notok}" -eq 0 ] && notok=FAIL
+    fi
+    printf '%-26s %-6s %-9s %-11s %-6s %-6s\n' \
+        "${name}" "${build}" "${warnings}" "${accept}" "${ok}" "${notok}" >> "${SUMMARY}"
 done
 
-# Build doc
-make html
+if [ $# -eq 0 ]; then
+    rm -rf "${BUILD_DIR}"
+    mkdir -p "${BUILD_DIR}"
+    doc=$(step "${LOG_DIR}/doc.log" make O="${BUILD_DIR}" html)
+    echo "documentation: ${doc}" >> "${SUMMARY}"
+fi
 
+echo
+cat "${SUMMARY}"
+echo "Logs in ${LOG_DIR}"
+
+# fail if any step failed or a test reported "not ok"
+awk '
+    $1 == "documentation:" { if ($2 != "ok") failed = 1; next }
+    NR > 1 && ($2 != "ok" || ($4 != "ok" && $4 != "-") || ($6 != "0" && $6 != "-")) { failed = 1 }
+    END { exit failed }
+' "${SUMMARY}"
