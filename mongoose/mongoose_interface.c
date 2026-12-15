@@ -893,6 +893,7 @@ static void upload_handler(struct mg_connection *nc, int ev, void *ev_data)
 
 			mp->user_data = NULL;
 			mg_timer_free(&fus->c->mgr->timers, fus->timer);
+			mg_free(fus->timer);
 			free(fus);
 			break;
 	}
