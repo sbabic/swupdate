@@ -838,31 +838,28 @@ static void upload_handler(struct mg_connection *nc, int ev, void *ev_data)
 		case MG_EV_HTTP_PART_DATA:
 			mp = (struct mg_http_multipart *) ev_data;
 			fus = (struct file_upload_state *) mp->user_data;
+			mp->num_data_consumed = 0;
 
-			if (!fus)
+			if (!fus || fus->error_report)
 				break;
 
+			/* Buffered client data can wait on a busy installer. */
+			fus->last_io_time = mg_millis();
+
 			written = write(fus->fd, (char *) mp->part.body.buf, mp->part.body.len);
-			/*
-			 * IPC seems to block, wait for a while
-			 */
-			if (written != mp->part.body.len) {
-				if (written < 0) {
-					if (errno != EAGAIN && errno != EWOULDBLOCK) {
-						if ((mp->part.body.len + fus->len) == mp->len) {
-							/*
-							 * Simply consumes the data to unblock the sender
-							 */
-							written = (ssize_t) mp->part.body.len;
-						} else if (!fus->error_report) {
-							ERROR("Writing to IPC fails due to %s", strerror(errno));
-							fus->error_report = true;
-							nc->is_draining = 1;
-						}
-					} else
-						written = 0;
+			if (written < 0) {
+				if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+					break; /* Retry buffered data on the next poll. */
+				if (errno == EPIPE && (mp->part.body.len + fus->len) == mp->len) {
+					/* The installer may have finished and closed IPC already. */
+					written = (ssize_t)mp->part.body.len;
+				} else {
+					ERROR("Writing to IPC fails due to %s", strerror(errno));
+					fus->error_report = true;
+					mg_http_reply(nc, 500, "", "%s", "Failed to write upload data\n");
+					nc->is_draining = 1;
+					break;
 				}
-				usleep(100);
 			}
 
 			mp->num_data_consumed = written;
@@ -876,8 +873,6 @@ static void upload_handler(struct mg_connection *nc, int ev, void *ev_data)
 				fus->percent = percent;
 				swupdate_download_update(fus->percent, mp->len);
 			}
-
-			fus->last_io_time = mg_millis();
 
 			break;
 
