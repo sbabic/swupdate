@@ -37,40 +37,12 @@ static inline int get_x509_purpose(unsigned int purpose) {
 	return openssl_map_purpose[purpose];
 }
 
-static inline uint32_t SSL_X509_get_extension_flags(X509 *x)
-{
-#if OPENSSL_VERSION_NUMBER < 0x10100000L
-	return x->ex_flags;
-#else
-	return X509_get_extension_flags(x);
-#endif
-}
-
-static inline uint32_t SSL_X509_get_extended_key_usage(X509 *x)
-{
-#if OPENSSL_VERSION_NUMBER < 0x10100000L
-	return x->ex_xkusage;
-#else
-	return X509_get_extended_key_usage(x);
-#endif
-}
-
-/* KeyUsage bits, all bits set if the certificate has no KeyUsage */
-static inline uint32_t SSL_X509_get_key_usage(X509 *x)
-{
-#if OPENSSL_VERSION_NUMBER < 0x10100000L
-	return (x->ex_flags & EXFLAG_KUSAGE) ? x->ex_kusage : UINT32_MAX;
-#else
-	return X509_get_key_usage(x);
-#endif
-}
-
 #ifndef CONFIG_CMS_IGNORE_CERTIFICATE_PURPOSE
 static int check_code_sign(const X509_PURPOSE *xp, const X509 *crt, int ca)
 {
 	X509 *x = (X509 *)crt;
-	uint32_t ex_flags = SSL_X509_get_extension_flags(x);
-	uint32_t ex_xkusage = SSL_X509_get_extended_key_usage(x);
+	uint32_t ex_flags = X509_get_extension_flags(x);
+	uint32_t ex_xkusage = X509_get_extended_key_usage(x);
 
 	(void)xp;
 
@@ -92,8 +64,9 @@ static int check_code_sign(const X509_PURPOSE *xp, const X509 *crt, int ca)
 	/*
 	 * The signer must be allowed to sign: this purpose replaces the
 	 * check of OpenSSL, so a KeyUsage restriction must be enforced here.
+	 * X509_get_key_usage() returns all bits set if there is no KeyUsage.
 	 */
-	if (!(SSL_X509_get_key_usage(x) & KU_DIGITAL_SIGNATURE))
+	if (!(X509_get_key_usage(x) & KU_DIGITAL_SIGNATURE))
 		return 0;
 
 	return (ex_flags & EXFLAG_XKUSAGE) && (ex_xkusage & XKU_CODE_SIGN);

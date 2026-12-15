@@ -56,9 +56,6 @@ static void *openssl_DECRYPT_init(unsigned char *key, char keylen, unsigned char
 		return NULL;
 	}
 
-#if OPENSSL_VERSION_NUMBER < 0x10100000L
-	EVP_CIPHER_CTX_init(&dgst->ctxdec);
-#else
 	dgst->ctxdec = EVP_CIPHER_CTX_new();
 	if (dgst->ctxdec == NULL) {
 		ERROR("Cannot initialize cipher context.");
@@ -71,7 +68,6 @@ static void *openssl_DECRYPT_init(unsigned char *key, char keylen, unsigned char
 		free(dgst);
 		return NULL;
 	}
-#endif
 
 	/*
 	 * Check openSSL documentation for return errors
@@ -128,11 +124,7 @@ static void openssl_DECRYPT_cleanup(void *ctx)
 {
 	struct openssl_digest *dgst = (struct openssl_digest *)ctx;
 	if (dgst) {
-#if OPENSSL_VERSION_NUMBER < 0x10100000L
-		EVP_CIPHER_CTX_cleanup(SSL_GET_CTXDEC(dgst));
-#else
 		EVP_CIPHER_CTX_free(SSL_GET_CTXDEC(dgst));
-#endif
 		free(dgst);
 		dgst = NULL;
 	}

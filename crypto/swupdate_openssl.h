@@ -22,6 +22,10 @@
 #include <openssl/opensslv.h>
 #include <openssl/cms.h>
 
+#if OPENSSL_VERSION_NUMBER < 0x10100000L
+#error "SWUpdate requires OpenSSL 1.1.0 or newer"
+#endif
+
 #if !defined(X509_PURPOSE_CODE_SIGN)
 #define X509_PURPOSE_CODE_SIGN (X509_PURPOSE_MAX + 1)
 #endif
@@ -37,19 +41,11 @@ struct openssl_digest {
 	X509_STORE *certs;	/* this is used if CMS is set */
 	X509 *decrypt_cert;
 	EVP_MD_CTX *ctx;
-#if OPENSSL_VERSION_NUMBER < 0x10100000L
-	EVP_CIPHER_CTX ctxdec;
-#else
 	EVP_CIPHER_CTX *ctxdec;
-#endif
 	BIO *cryptbuf;
 	BIO *plain;
 };
 
-#if OPENSSL_VERSION_NUMBER < 0x10100000L
-#define SSL_GET_CTXDEC(dgst) &dgst->ctxdec
-#else
 #define SSL_GET_CTXDEC(dgst) dgst->ctxdec
-#endif
 
 

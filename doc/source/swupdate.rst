@@ -221,6 +221,8 @@ There are only a few libraries strictly required to compile SWUpdate:
 
 Further library dependencies may be required when activating more
 SWUpdate features, see the next section on `Configuring SWUpdate`_.
+If OpenSSL is used as crypto library, version 1.1.0 or later is
+required.
 
 
 Configuring SWUpdate
