@@ -3,6 +3,17 @@
  * SPDX-License-Identifier: GPL-2.0-only
  */
 
+/*
+ * A multipart upload ends with "\r\n--XYZ--\r\n". These delimiter bytes
+ * must not reach the installer, and "XYZ" inside the file is ordinary data.
+ * The old parser searched for bare "XYZ" and assumed the delimiter was at
+ * the end of the receive buffer, corrupting or prematurely ending uploads.
+ *
+ * Send the same binary file in two packets, trying every split position.
+ * Check that the parser waits for the complete delimiter, delivers the file
+ * unchanged, and leaves bytes after the delimiter in the receive buffer.
+ * Start after the part headers; capture data events instead of installing.
+ */
 #include <stdarg.h>
 #include <stddef.h>
 #include <setjmp.h>
@@ -13,7 +24,10 @@
 
 void __wrap_mg_call(struct mg_connection *c, int ev, void *ev_data);
 
+static unsigned char received[128];
+static size_t received_len;
 static unsigned int ended;
+static unsigned int begun;
 static int end_status;
 
 void __wrap_mg_call(struct mg_connection *c, int ev, void *ev_data)
@@ -21,9 +35,107 @@ void __wrap_mg_call(struct mg_connection *c, int ev, void *ev_data)
 	struct mg_http_multipart *mp = ev_data;
 
 	(void)c;
-	if (ev == MG_EV_HTTP_PART_END) {
+	if (ev == MG_EV_HTTP_PART_BEGIN) {
+		begun++;
+	} else if (ev == MG_EV_HTTP_PART_END) {
 		ended++;
 		end_status = mp->status;
+	} else if (ev == MG_EV_HTTP_PART_DATA) {
+		assert_true(received_len + mp->part.body.len <= sizeof(received));
+		memcpy(received + received_len, mp->part.body.buf, mp->part.body.len);
+		received_len += mp->part.body.len;
+	}
+}
+
+static void feed(struct mg_connection *c, const void *data, size_t len)
+{
+	if (len)
+		assert_int_equal(mg_iobuf_add(&c->recv, c->recv.len, data, len), len);
+	mg_http_multipart_continue(c);
+}
+
+static void test_file_bytes_survive_every_packet_split(void **state)
+{
+	/* Include a NUL and boundary lookalikes that must remain file bytes. */
+	const char file[] = "abc\0XYZ\r\n--XYZ!\r\n--XYZ--oops\r\nend";
+	const char trailer[] = "\r\n--XYZ--\r\nepilogue";
+	char wire[sizeof(file) + sizeof(trailer) - 2];
+	size_t delimiter_end = sizeof(wire) - strlen("epilogue");
+
+	(void)state;
+	memcpy(wire, file, sizeof(file) - 1);
+	memcpy(wire + sizeof(file) - 1, trailer, sizeof(trailer) - 1);
+	for (size_t split = 0; split <= sizeof(wire); split++) {
+		struct mg_connection c = {0};
+		struct mg_http_multipart_stream *mp = calloc(1, sizeof(*mp));
+
+		assert_non_null(mp);
+		mp->boundary = mg_strdup(mg_str("XYZ"));
+		assert_non_null(mp->boundary.buf);
+		mp->state = MPS_WAITING_FOR_CHUNK;
+		c.pfn_data = mp;
+		c.recv.align = 64;
+		received_len = ended = 0;
+
+		feed(&c, wire, split);
+		if (split < delimiter_end)
+			assert_int_equal(ended, 0); /* No complete closing line yet. */
+		feed(&c, wire + split, sizeof(wire) - split);
+		assert_int_equal(ended, 1);
+		assert_int_equal(end_status, 0);
+		assert_null(c.pfn_data);
+		assert_int_equal(received_len, sizeof(file) - 1);
+		assert_memory_equal(received, file, received_len);
+		assert_int_equal(c.recv.len, strlen("epilogue"));
+		assert_memory_equal(c.recv.buf, "epilogue", c.recv.len);
+		mg_iobuf_free(&c.recv);
+	}
+}
+
+/* A second file or form field must not start another installer request. */
+static void test_first_delimiter_finishes_upload(void **state)
+{
+	const char *second_parts[] = {
+		"Content-Disposition: form-data; name=\"file\"; filename=\"second.swu\"\r\n"
+		"\r\nsecond\r\n--XYZ--\r\n",
+		"Content-Disposition: form-data; name=\"field\"\r\n"
+		"\r\nvalue\r\n--XYZ--\r\n",
+	};
+	const char first[] =
+		"--XYZ\r\nContent-Disposition: form-data; name=\"file\"; filename=\"first.swu\"\r\n"
+		"\r\nfirst\r\n--XYZ\r\n";
+	char wire[512];
+
+	(void)state;
+	for (size_t part = 0; part < sizeof(second_parts) / sizeof(second_parts[0]); part++) {
+		size_t wire_len = snprintf(wire, sizeof(wire), "%s%s", first, second_parts[part]);
+
+		assert_true(wire_len < sizeof(wire));
+		for (size_t split = 0; split <= wire_len; split++) {
+			struct mg_connection c = {0};
+			struct mg_http_multipart_stream *mp = calloc(1, sizeof(*mp));
+
+			assert_non_null(mp);
+			mp->boundary = mg_strdup(mg_str("XYZ"));
+			assert_non_null(mp->boundary.buf);
+			c.pfn_data = mp;
+			c.recv.align = 64;
+			received_len = begun = ended = 0;
+
+			feed(&c, wire, split);
+			if (split < sizeof(first) - 1)
+				assert_int_equal(ended, 0);
+			feed(&c, wire + split, wire_len - split);
+			assert_int_equal(begun, 1);
+			assert_int_equal(ended, 1);
+			assert_int_equal(end_status, 0);
+			assert_null(c.pfn_data);
+			assert_int_equal(received_len, strlen("first"));
+			assert_memory_equal(received, "first", received_len);
+			assert_int_equal(c.recv.len, strlen(second_parts[part]));
+			assert_memory_equal(c.recv.buf, second_parts[part], c.recv.len);
+			mg_iobuf_free(&c.recv);
+		}
 	}
 }
 
@@ -50,6 +162,8 @@ static void test_disconnect_reports_error_and_frees_stream(void **state)
 int main(void)
 {
 	const struct CMUnitTest tests[] = {
+		cmocka_unit_test(test_file_bytes_survive_every_packet_split),
+		cmocka_unit_test(test_first_delimiter_finishes_upload),
 		cmocka_unit_test(test_disconnect_reports_error_and_frees_stream),
 	};
 

@@ -263,34 +263,45 @@ static int mg_http_multipart_process_boundary(struct mg_connection *c) {
 static int mg_http_multipart_continue_wait_for_chunk(struct mg_connection *c) {
 	struct mg_http_multipart_stream *mp_stream = c->pfn_data;
 	struct mg_iobuf *io = &c->recv;
+	size_t marker_len = mp_stream->boundary.len + 4; /* \r\n--boundary */
+	size_t delimiter_len = 0;
+	size_t data_len;
 
-	const char *boundary;
-	if ((int) io->len < mp_stream->boundary.len + 6 /* \r\n, --, -- */) {
-		return 0;
+	/* Keep enough bytes for a closing delimiter split across reads. */
+	data_len = io->len > marker_len + 3 ? io->len - (marker_len + 3) : 0;
+	for (size_t i = 0; i + marker_len + 2 <= io->len; i++) {
+		const char *tail = (char *) io->buf + i + marker_len;
+
+		if (memcmp(io->buf + i, "\r\n--", 4) != 0 ||
+		    memcmp(io->buf + i + 4, mp_stream->boundary.buf,
+			   mp_stream->boundary.len) != 0)
+			continue;
+
+		if (memcmp(tail, "\r\n", 2) == 0) {
+			delimiter_len = marker_len + 2;
+		} else if (i + marker_len + 4 <= io->len &&
+			   memcmp(tail, "--\r\n", 4) == 0) {
+			delimiter_len = marker_len + 4;
+		} else
+			continue;
+		data_len = i;
+		break;
 	}
 
-	boundary = mg_strstr(mg_str_n((char *) io->buf, io->len), mp_stream->boundary);
-	if (boundary == NULL) {
-		size_t data_len = io->len - (mp_stream->boundary.len + 6);
-		if (data_len > 0) {
-			size_t consumed = mg_http_multipart_call_handler(
-					c, MG_EV_HTTP_PART_DATA, (char *) io->buf, (size_t) data_len);
-			mg_iobuf_del(io, 0, consumed);
-		}
-		return 0;
-	} else {
-		size_t data_len = io->len - (mp_stream->boundary.len + 6);
+	if (data_len > 0) {
 		size_t consumed = mg_http_multipart_call_handler(c, MG_EV_HTTP_PART_DATA,
 				 (char *) io->buf, data_len);
 		mg_iobuf_del(io, 0, consumed);
-		if (consumed == data_len) {
-			mg_iobuf_del(io, 0, mp_stream->boundary.len + 6);
-			mp_stream->state = MPS_FINALIZE;
-			return 1;
-		} else {
+		if (consumed != data_len)
 			return 0;
-		}
 	}
+	if (delimiter_len == 0)
+		return 0;
+
+	mg_iobuf_del(io, 0, delimiter_len);
+	/* SWUpdate accepts one file per request, including multipart forms. */
+	mp_stream->state = MPS_FINALIZE;
+	return 1;
 }
 
 static void mg_http_multipart_continue(struct mg_connection *c) {
