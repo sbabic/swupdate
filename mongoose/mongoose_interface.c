@@ -756,7 +756,9 @@ static void timer_ev_handler(void *fn_data)
 		/* Connection lost, drop data */
 		ERROR("Connection lost, no data for %" PRId64 " seconds, closing...",
 			  (mg_millis() - fus->last_io_time) / 1000);
+		void *stream = fus->c->pfn_data;
 		mg_http_reply(fus->c, 408, "", "%s", "Request Timeout\n");
+		fus->c->pfn_data = stream;
 		fus->c->is_draining = 1;
 		mg_timer_free(&fus->c->mgr->timers, fus->timer);
 	}

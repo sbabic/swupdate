@@ -134,6 +134,8 @@ static size_t mg_http_multipart_call_handler(struct mg_connection *c, int ev,
 	mp.num_data_consumed = data_len;
 	mp.len = mp_stream->len;
 	mg_call(c, ev, &mp);
+	/* mg_http_reply() clears pfn_data; keep the stream until finalization. */
+	c->pfn_data = mp_stream;
 	mp_stream->user_data = mp.user_data;
 	mp_stream->data_avail = (mp.num_data_consumed != data_len);
 	return mp.num_data_consumed;
@@ -146,6 +148,7 @@ static void mg_http_multipart_finalize(struct mg_connection *c) {
 	mg_http_free_proto_data_mp_stream(mp_stream);
 	mp_stream->state = MPS_FINISHED;
 	free(mp_stream);
+	c->pfn_data = NULL;
 	c->data[0] = '\0';
 }
 
