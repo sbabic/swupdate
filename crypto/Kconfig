@@ -90,7 +90,7 @@ config CMS_IGNORE_ADDITIONAL_CERTS
 
 config CMS_REQUIRE_HYBRID_PQC
 	bool "Require a hybrid (classic + post-quantum) signature"
-	depends on SIGALG_CMS && SSL_IMPL_OPENSSL && !CMS_SKIP_UNKNOWN_SIGNERS
+	depends on SIGALG_CMS && SSL_IMPL_OPENSSL
 	help
 	  Reject a verified CMS update unless its signers include at least one
 	  classic (RSA, ECDSA) and at least one post-quantum (ML-DSA, SLH-DSA)
@@ -98,8 +98,7 @@ config CMS_REQUIRE_HYBRID_PQC
 	  unauthenticated SignerInfo set and downgrade a dual-signed update to a
 	  single algorithm.
 
-	  Only holds when every signer is trusted, so it is not compatible with
-	  CMS_SKIP_UNKNOWN_SIGNERS. Requires OpenSSL >= 3.5.
+	  Requires OpenSSL >= 3.5.
 endmenu
 
 menu "Encryption"
