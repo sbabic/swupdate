@@ -38,6 +38,7 @@ struct mg_http_multipart_stream {
 	enum mg_http_multipart_stream_state state;
 	int processing_part;
 	int data_avail;
+	int status;
 	size_t len;
 };
 
@@ -133,6 +134,7 @@ static size_t mg_http_multipart_call_handler(struct mg_connection *c, int ev,
 	mp.part.body.len = data_len;
 	mp.num_data_consumed = data_len;
 	mp.len = mp_stream->len;
+	mp.status = mp_stream->status;
 	mg_call(c, ev, &mp);
 	/* mg_http_reply() clears pfn_data; keep the stream until finalization. */
 	c->pfn_data = mp_stream;
@@ -339,15 +341,18 @@ void multipart_upload_handler(struct mg_connection *c, int ev, void *ev_data)
 	struct mg_http_multipart_stream *mp_stream = c->pfn_data;
 	struct mg_str *s;
 
-	if (mp_stream != NULL && mp_stream->boundary.len != 0) {
-		if (ev == MG_EV_READ || ev == MG_EV_HTTP_MSG || (ev == MG_EV_POLL && mp_stream->data_avail)) {
-			mg_http_multipart_continue(c);
-		} else if (ev == MG_EV_CLOSE) {
+	if (mp_stream != NULL) {
+		if (ev == MG_EV_CLOSE) {
 			/*
 			 * Multipart message is in progress, but connection is closed.
 			 * Finish part and request with an error flag.
 			 */
+			mp_stream->status = -1;
 			mp_stream->state = MPS_FINALIZE;
+			mg_http_multipart_continue(c);
+		} else if (mp_stream->boundary.len != 0 &&
+			   (ev == MG_EV_READ || ev == MG_EV_HTTP_MSG ||
+			    (ev == MG_EV_POLL && mp_stream->data_avail))) {
 			mg_http_multipart_continue(c);
 		}
 		return;

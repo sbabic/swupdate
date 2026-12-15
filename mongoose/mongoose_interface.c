@@ -79,7 +79,7 @@ struct file_upload_state {
 	struct mg_connection *c;
 	size_t len;
 	int fd;
-	bool error_report; /* if set, stop to flood with errors */
+	bool error_report; /* upload failed: suppress duplicate errors and success replies */
 	uint8_t percent;
 	struct mg_timer *timer;
 	uint64_t last_io_time;
@@ -751,11 +751,12 @@ static void timer_ev_handler(void *fn_data)
 	/*
 	 * Check if a multi-part was initiated
 	 */
-	if (fus && (watchdog_conn > 0) &&
+	if (fus && !fus->error_report && (watchdog_conn > 0) &&
 		(mg_millis() - fus->last_io_time > (watchdog_conn * 1000))) {
 		/* Connection lost, drop data */
 		ERROR("Connection lost, no data for %" PRId64 " seconds, closing...",
 			  (mg_millis() - fus->last_io_time) / 1000);
+		fus->error_report = true;
 		void *stream = fus->c->pfn_data;
 		mg_http_reply(fus->c, 408, "", "%s", "Request Timeout\n");
 		fus->c->pfn_data = stream;
@@ -889,7 +890,8 @@ static void upload_handler(struct mg_connection *nc, int ev, void *ev_data)
 
 			ipc_end(fus->fd);
 
-			mongoose_upload_ok_reply(nc, &mp->part.filename, fus->len);
+			if (!fus->error_report && mp->status == 0)
+				mongoose_upload_ok_reply(nc, &mp->part.filename, fus->len);
 
 			mp->user_data = NULL;
 			mg_timer_free(&fus->c->mgr->timers, fus->timer);

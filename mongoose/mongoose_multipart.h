@@ -19,6 +19,9 @@
  * license, as set out in <https://www.cesanta.com/license>.
  */
 
+#ifndef SWUPDATE_MONGOOSE_MULTIPART_H
+#define SWUPDATE_MONGOOSE_MULTIPART_H
+
 #include "mongoose.h"
 
 enum {
@@ -44,3 +47,5 @@ struct mg_http_multipart {
 };
 
 void multipart_upload_handler(struct mg_connection *nc, int ev, void *ev_data);
+
+#endif
