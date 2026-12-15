@@ -91,7 +91,7 @@ endif
 # Usage: $(eval $(call pkg_check_modules,VARIABLE-PREFIX,MODULES))
 define pkg_check_modules
 $(1)_CFLAGS := $(shell $(PKG_CONFIG) $(PKG_CONFIG_FLAGS) --cflags $(2))
-$(1)_LIBS := $(shell $(PKG_CONFIG) $(PKG_CONFIG_FLAGS) --libs $(2))
+$(1)_LDFLAGS := $(shell $(PKG_CONFIG) $(PKG_CONFIG_FLAGS) --libs-only-L $(2))
 $(1)_LDLIBS := $(patsubst -l%,%,$(shell $(PKG_CONFIG) $(PKG_CONFIG_FLAGS) --libs-only-l $(2)))
 $(1)_VERSION := $(shell $(PKG_CONFIG) $(PKG_CONFIG_FLAGS) --modversion $(2) | cut -d'.' -f1,2)
 endef
@@ -123,7 +123,7 @@ else
 $(error CONFIG_LUAPKG=${CONFIG_LUAPKG} not found by $(PKG_CONFIG), and no lua package: install the Lua development package or set CONFIG_LUAPKG)
 endif
 KBUILD_CFLAGS += $(LUABUILD_CFLAGS)
-KBUILD_LIBS += $(LUABUILD_LIBS)
+PKG_LDFLAGS += $(LUABUILD_LDFLAGS)
 LDLIBS += $(LUABUILD_LDLIBS)
 LUAVER :=  $(LUABUILD_VERSION)
 endif
@@ -184,7 +184,7 @@ endif
 ifeq ($(CONFIG_PKCS11),y)
 $(eval $(call pkg_check_modules, P11BUILD, "p11-kit-1"))
 KBUILD_CFLAGS += $(P11BUILD_CFLAGS)
-KBUILD_LIBS += $(P11BUILD_LIBS)
+PKG_LDFLAGS += $(P11BUILD_LDFLAGS)
 LDLIBS += p11-kit
 endif
 
@@ -349,6 +349,9 @@ ifneq ($(CONFIG_EXTRA_LDLIBS),)
 LDLIBS += $(strip $(subst ",,$(CONFIG_EXTRA_LDLIBS)))
 #"))
 endif
+
+# Actually use ldflags gathered from pkg-config
+EXTRA_LDFLAGS += $(PKG_LDFLAGS)
 
 # Busybox is a stack-fatty so make sure we increase default size
 # TODO: use "make stksizes" to find & fix big stack users
