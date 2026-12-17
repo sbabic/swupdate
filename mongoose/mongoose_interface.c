@@ -955,7 +955,10 @@ static void ev_handler(struct mg_connection *nc, int ev, void *ev_data)
 	} else if (nc->data[0] == 'M' && (ev == MG_EV_READ || ev == MG_EV_POLL || ev == MG_EV_CLOSE)) {
 		if (nc->recv.len >= MG_MAX_RECV_SIZE && ev == MG_EV_READ)
 			nc->is_full = true;
-		multipart_upload_handler(nc, ev, ev_data);
+		/* Initialization may have rejected the request without a stream.
+		 * MG_EV_READ carries a byte count, not an HTTP message. */
+		if (nc->pfn_data != NULL)
+			multipart_upload_handler(nc, ev, ev_data);
 		if (nc->recv.len < MG_MAX_RECV_SIZE && ev == MG_EV_POLL)
 			nc->is_full = false;
 #if MG_TLS

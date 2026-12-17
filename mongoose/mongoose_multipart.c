@@ -40,6 +40,7 @@ struct mg_http_multipart_stream {
 	int data_avail;
 	int status;
 	size_t len;
+	size_t remaining; /* HTTP body bytes not yet removed from recv */
 };
 
 static void mg_http_free_proto_data_mp_stream(
@@ -81,6 +82,11 @@ static void mg_http_multipart_begin(struct mg_connection *c,
 	if (ct->len < 9 || strncmp(ct->buf, "multipart", 9) != 0) {
 		return;
 	}
+	if (mg_http_get_header(hm, "Content-Length") == NULL) {
+		mg_http_reply(c, 400, "", "%s", "Content-Length required\n");
+		c->is_draining = 1;
+		return;
+	}
 
 	boundary = mg_http_get_header_var(*ct, mg_str_n("boundary", 8));
 	if (boundary.len == 0) {
@@ -113,8 +119,9 @@ static void mg_http_multipart_begin(struct mg_connection *c,
 		mp_stream->part.name.buf = mp_stream->part.filename.buf = NULL;
 		mp_stream->part.name.len = mp_stream->part.filename.len = 0;
 		mp_stream->len = hm->body.len;
+		mp_stream->remaining = hm->body.len;
 		c->pfn_data = mp_stream;
-		mg_iobuf_del(io, 0, hm->head.len + 2);
+		mg_iobuf_del(io, 0, hm->head.len);
 	}
 }
 
@@ -308,7 +315,7 @@ static int mg_http_multipart_continue_wait_for_chunk(struct mg_connection *c) {
 	return 1;
 }
 
-static void mg_http_multipart_continue(struct mg_connection *c) {
+static void mg_http_multipart_continue_inner(struct mg_connection *c) {
 	struct mg_http_multipart_stream *mp_stream = c->pfn_data;
 
 	if(mp_stream == NULL) {
@@ -347,6 +354,46 @@ static void mg_http_multipart_continue(struct mg_connection *c) {
 				return;
 			}
 		}
+	}
+}
+
+static void mg_http_multipart_continue(struct mg_connection *c) {
+	struct mg_http_multipart_stream *mp = c->pfn_data;
+	struct mg_iobuf *io = &c->recv;
+	size_t visible, tail, consumed;
+	bool body_complete;
+
+	if (mp == NULL) {
+		return;
+	}
+
+	/* Limit the parser to bytes within the declared HTTP body. */
+	body_complete = io->len >= mp->remaining;
+	visible = body_complete ? mp->remaining : io->len;
+	tail = io->len - visible;
+	io->len = visible;
+
+	mg_http_multipart_continue_inner(c);
+	consumed = visible - io->len;
+
+	/* Preserve any bytes buffered after the HTTP body. */
+	if (tail) {
+		memmove(io->buf + io->len, io->buf + visible, tail);
+	}
+	io->len += tail;
+
+	if (c->pfn_data != mp) {
+		return;
+	}
+	mp->remaining -= consumed;
+
+	if (body_complete && !mp->data_avail && !c->is_draining) {
+		mp->status = -1;
+		mg_http_reply(c, 400, "", "%s", "Incomplete multipart body\n");
+		c->pfn_data = mp;
+		c->is_draining = 1;
+		mp->state = MPS_FINALIZE;
+		mg_http_multipart_continue_inner(c);
 	}
 }
 

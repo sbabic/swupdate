@@ -30,6 +30,7 @@ static unsigned int ended;
 static unsigned int begun;
 static int end_status;
 static size_t begin_len;
+static int block_data;
 
 void __wrap_mg_call(struct mg_connection *c, int ev, void *ev_data)
 {
@@ -43,6 +44,10 @@ void __wrap_mg_call(struct mg_connection *c, int ev, void *ev_data)
 		ended++;
 		end_status = mp->status;
 	} else if (ev == MG_EV_HTTP_PART_DATA) {
+		if (block_data) {
+			mp->num_data_consumed = 0;
+			return;
+		}
 		assert_true(received_len + mp->part.body.len <= sizeof(received));
 		memcpy(received + received_len, mp->part.body.buf, mp->part.body.len);
 		received_len += mp->part.body.len;
@@ -75,6 +80,7 @@ static void test_file_bytes_survive_every_packet_split(void **state)
 		mp->boundary = mg_strdup(mg_str("XYZ"));
 		assert_non_null(mp->boundary.buf);
 		mp->state = MPS_WAITING_FOR_CHUNK;
+		mp->remaining = SIZE_MAX;
 		c.pfn_data = mp;
 		c.recv.align = 64;
 		received_len = ended = 0;
@@ -122,6 +128,7 @@ static void test_first_delimiter_finishes_upload(void **state)
 			mp->boundary = mg_strdup(mg_str("XYZ"));
 			assert_non_null(mp->boundary.buf);
 			mp->len = wire_len;
+			mp->remaining = wire_len;
 			c.pfn_data = mp;
 			c.recv.align = 64;
 			received_len = begun = ended = 0;
@@ -148,6 +155,51 @@ static void test_first_delimiter_finishes_upload(void **state)
 	}
 }
 
+static void test_delimiter_respects_content_length(void **state)
+{
+	const char received_data[] = "file\r\n--XYZ--\r\nNEXT";
+	size_t body_len = sizeof(received_data) - 1 - strlen("NEXT");
+
+	(void)state;
+	/* Try every body limit and every split into two reads. */
+	for (size_t declared = 0; declared <= body_len; declared++) {
+		for (size_t split = 0; split <= sizeof(received_data) - 1; split++) {
+			struct mg_connection c = {0};
+			struct mg_http_multipart_stream *mp = calloc(1, sizeof(*mp));
+
+			assert_non_null(mp);
+			mp->boundary = mg_strdup(mg_str("XYZ"));
+			assert_non_null(mp->boundary.buf);
+			mp->state = MPS_WAITING_FOR_CHUNK;
+			mp->remaining = declared;
+			c.pfn_data = mp;
+			c.recv.align = 64;
+			received_len = ended = 0;
+			/* Also retry once with the complete body buffered and IPC busy. */
+			block_data = declared == body_len && split == sizeof(received_data) - 1;
+			feed(&c, received_data, split);
+			if (block_data) {
+				assert_int_equal(ended, 0);
+				block_data = 0;
+				feed(&c, NULL, 0);
+			}
+			feed(&c, received_data + split, sizeof(received_data) - 1 - split);
+			assert_int_equal(ended, 1);
+			assert_int_equal(end_status, declared == body_len ? 0 : -1);
+			assert_null(c.pfn_data);
+			assert_true(received_len <= declared);
+			if (declared == body_len) {
+				assert_int_equal(received_len, 4);
+				assert_memory_equal(received, "file", 4);
+				assert_int_equal(c.recv.len, 4);
+				assert_memory_equal(c.recv.buf, "NEXT", 4);
+			}
+			mg_iobuf_free(&c.recv);
+			mg_iobuf_free(&c.send);
+		}
+	}
+}
+
 static void test_file_length_with_part_headers(void **state)
 {
 	const char *extra_headers[] = { "", "Content-Type: application/octet-stream\r\n",
@@ -167,7 +219,7 @@ static void test_file_length_with_part_headers(void **state)
 			assert_non_null(mp);
 			mp->boundary = mg_strdup(mg_str("XYZ"));
 			assert_non_null(mp->boundary.buf);
-			mp->len = len;
+			mp->len = mp->remaining = len;
 			c.pfn_data = mp;
 			c.recv.align = 64;
 			received_len = begun = ended = 0;
@@ -180,6 +232,24 @@ static void test_file_length_with_part_headers(void **state)
 			mg_iobuf_free(&c.recv);
 		}
 	}
+}
+
+static void test_reject_missing_content_length(void **state)
+{
+	const char request[] =
+		"POST /upload HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=XYZ\r\n\r\n";
+	struct mg_connection c = {0};
+	struct mg_http_message hm;
+
+	(void)state;
+	assert_true(mg_http_parse(request, strlen(request), &hm) > 0);
+	test_multipart_upload_handler(&c, MG_EV_READ, &hm);
+	assert_null(c.pfn_data);
+	assert_int_equal(c.data[0], 'M');
+	assert_true(c.is_draining);
+	assert_true(c.send.len >= strlen("HTTP/1.1 400 "));
+	assert_memory_equal(c.send.buf, "HTTP/1.1 400 ", strlen("HTTP/1.1 400 "));
+	mg_iobuf_free(&c.send);
 }
 
 /* A disconnect must report an aborted part, even if initialization failed. */
@@ -207,7 +277,9 @@ int main(void)
 	const struct CMUnitTest tests[] = {
 		cmocka_unit_test(test_file_bytes_survive_every_packet_split),
 		cmocka_unit_test(test_first_delimiter_finishes_upload),
+		cmocka_unit_test(test_delimiter_respects_content_length),
 		cmocka_unit_test(test_file_length_with_part_headers),
+		cmocka_unit_test(test_reject_missing_content_length),
 		cmocka_unit_test(test_disconnect_reports_error_and_frees_stream),
 	};
 

@@ -259,6 +259,20 @@ static void test_busy_installer_does_not_time_out(void **state)
 	}
 }
 
+static void test_rejected_multipart_ignores_later_read(void **state)
+{
+	struct mg_connection c = {0};
+	size_t bytes_read = 1;
+
+	(void)state;
+	c.data[0] = 'M';
+	c.is_draining = 1;
+	replies = 0;
+	ev_handler(&c, MG_EV_READ, &bytes_read);
+	assert_int_equal(replies, 0);
+	assert_null(c.pfn_data);
+}
+
 int main(void)
 {
 	const struct CMUnitTest tests[] = {
@@ -267,6 +281,7 @@ int main(void)
 		cmocka_unit_test(test_busy_installer_does_not_time_out),
 		cmocka_unit_test(test_success_reply_only_for_completed_upload),
 		cmocka_unit_test(test_error_reply_preserves_stream_for_cleanup),
+		cmocka_unit_test(test_rejected_multipart_ignores_later_read),
 	};
 
 	return cmocka_run_group_tests(tests, NULL, NULL);
