@@ -183,6 +183,13 @@ static int mg_http_multipart_wait_for_boundary(struct mg_connection *c) {
 			return 0;
 		}
 		if (strncmp(boundary_end, "--\r\n", 4) == 0) {
+			if (mp_stream->processing_part == 0) {
+				mp_stream->status = -1;
+				mg_http_reply(c, 400, "", "%s", "Missing multipart part\n");
+				/* mg_http_reply clears pfn_data; finalization needs it. */
+				c->pfn_data = mp_stream;
+				c->is_draining = 1;
+			}
 			mp_stream->state = MPS_FINALIZE;
 			mg_iobuf_del(io, 0, (boundary_end - (char *) io->buf) + 4);
 		} else {

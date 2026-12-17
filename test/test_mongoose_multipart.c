@@ -252,6 +252,34 @@ static void test_reject_missing_content_length(void **state)
 	mg_iobuf_free(&c.send);
 }
 
+static void test_reject_closing_boundary_without_part(void **state)
+{
+	const char body[] = "data\r\n--XYZ--\r\n";
+	(void)state;
+	for (size_t split = 0; split < sizeof(body); split++) {
+		struct mg_connection c = {0};
+		struct mg_http_multipart_stream *mp = calloc(1, sizeof(*mp));
+
+		assert_non_null(mp);
+		mp->boundary = mg_strdup(mg_str("XYZ"));
+		mp->len = mp->remaining = sizeof(body) - 1;
+		c.pfn_data = mp;
+		c.recv.align = 64;
+		begun = ended = 0;
+		feed(&c, body, split);
+		feed(&c, body + split, sizeof(body) - 1 - split);
+		assert_int_equal(begun, 0);
+		assert_int_equal(ended, 1);
+		assert_int_equal(end_status, -1);
+		assert_null(c.pfn_data);
+		assert_true(c.is_draining);
+		assert_true(c.send.len >= strlen("HTTP/1.1 400 "));
+		assert_memory_equal(c.send.buf, "HTTP/1.1 400 ", strlen("HTTP/1.1 400 "));
+		mg_iobuf_free(&c.recv);
+		mg_iobuf_free(&c.send);
+	}
+}
+
 /* A disconnect must report an aborted part, even if initialization failed. */
 static void test_disconnect_reports_error_and_frees_stream(void **state)
 {
@@ -280,6 +308,7 @@ int main(void)
 		cmocka_unit_test(test_delimiter_respects_content_length),
 		cmocka_unit_test(test_file_length_with_part_headers),
 		cmocka_unit_test(test_reject_missing_content_length),
+		cmocka_unit_test(test_reject_closing_boundary_without_part),
 		cmocka_unit_test(test_disconnect_reports_error_and_frees_stream),
 	};
 
