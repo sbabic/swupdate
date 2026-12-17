@@ -252,6 +252,47 @@ static void test_reject_missing_content_length(void **state)
 	mg_iobuf_free(&c.send);
 }
 
+static void test_reject_unsupported_content_type(void **state)
+{
+	const char *requests[] = {
+		"POST /upload HTTP/1.1\r\nContent-Type: application/octet-stream\r\nContent-Length: 0\r\n\r\n",
+		"POST /upload HTTP/1.1\r\nContent-Length: 0\r\n\r\n",
+	};
+
+	(void)state;
+	for (size_t i = 0; i < sizeof(requests) / sizeof(requests[0]); i++) {
+		struct mg_connection c = {0};
+		struct mg_http_message hm;
+
+		assert_true(mg_http_parse(requests[i], strlen(requests[i]), &hm) > 0);
+		test_multipart_upload_handler(&c, MG_EV_READ, &hm);
+		assert_null(c.pfn_data);
+		assert_true(c.is_draining);
+		assert_true(c.send.len >= strlen("HTTP/1.1 415 "));
+		assert_memory_equal(c.send.buf, "HTTP/1.1 415 ", strlen("HTTP/1.1 415 "));
+		mg_iobuf_free(&c.send);
+	}
+}
+
+static void test_multipart_content_type_case_insensitive(void **state)
+{
+	const char request[] = "POST /upload HTTP/1.1\r\n"
+		"Content-Type: Multipart/Form-Data; boundary=XYZ\r\n"
+		"Content-Length: 100\r\n\r\n";
+	struct mg_connection c = {0};
+	struct mg_http_message hm;
+
+	(void)state;
+	assert_int_equal(mg_iobuf_add(&c.recv, 0, request, strlen(request)), strlen(request));
+	assert_true(mg_http_parse((char *)c.recv.buf, c.recv.len, &hm) > 0);
+	test_multipart_upload_handler(&c, MG_EV_READ, &hm);
+	assert_non_null(c.pfn_data);
+	assert_false(c.is_draining);
+	test_multipart_upload_handler(&c, MG_EV_CLOSE, NULL);
+	mg_iobuf_free(&c.recv);
+	mg_iobuf_free(&c.send);
+}
+
 static void test_reject_closing_boundary_without_part(void **state)
 {
 	const char body[] = "data\r\n--XYZ--\r\n";
@@ -308,6 +349,8 @@ int main(void)
 		cmocka_unit_test(test_delimiter_respects_content_length),
 		cmocka_unit_test(test_file_length_with_part_headers),
 		cmocka_unit_test(test_reject_missing_content_length),
+		cmocka_unit_test(test_reject_unsupported_content_type),
+		cmocka_unit_test(test_multipart_content_type_case_insensitive),
 		cmocka_unit_test(test_reject_closing_boundary_without_part),
 		cmocka_unit_test(test_disconnect_reports_error_and_frees_stream),
 	};

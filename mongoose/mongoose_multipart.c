@@ -79,7 +79,7 @@ static void mg_http_multipart_begin(struct mg_connection *c,
 	}
 
 	/* Content-type should start with "multipart" */
-	if (ct->len < 9 || strncmp(ct->buf, "multipart", 9) != 0) {
+	if (ct->len < 9 || strncasecmp(ct->buf, "multipart", 9) != 0) {
 		return;
 	}
 	if (mg_http_get_header(hm, "Content-Length") == NULL) {
@@ -434,7 +434,7 @@ void multipart_upload_handler(struct mg_connection *c, int ev, void *ev_data)
 			return;
 		}
 		s = mg_http_get_header(hm, "Content-Type");
-		if (s != NULL && s->len >= 9 && strncmp(s->buf, "multipart", 9) == 0) {
+		if (s != NULL && s->len >= 9 && strncasecmp(s->buf, "multipart", 9) == 0) {
 			/* New request - new proto data */
 			c->data[0] = 'M';
 
@@ -442,5 +442,7 @@ void multipart_upload_handler(struct mg_connection *c, int ev, void *ev_data)
 			mg_http_multipart_continue(c);
 			return;
 		}
+		mg_http_reply(c, 415, "", "%s", "Unsupported Media Type\n");
+		c->is_draining = 1;
 	}
 }
