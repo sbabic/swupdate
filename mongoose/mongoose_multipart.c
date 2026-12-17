@@ -210,14 +210,16 @@ static int mg_http_multipart_process_boundary(struct mg_connection *c) {
 	struct mg_iobuf *io = &c->recv;
 	struct mg_http_multipart_stream *mp_stream = c->pfn_data;
 	size_t line_len;
+	size_t original_len = mp_stream->len;
 	boundary = mg_strstr(mg_str_n((char *) io->buf, io->len), mp_stream->boundary);
 	block_begin = boundary + mp_stream->boundary.len + 2;
 	data_size = io->len - (block_begin - (char *) io->buf);
-	mg_http_multipart_sub_len(mp_stream, (2 * mp_stream->boundary.len) + 6);
+	/* Opening and closing delimiter lines, including their CRLFs. */
+	mg_http_multipart_sub_len(mp_stream, (2 * mp_stream->boundary.len) + 12);
 
 	while (data_size > 0 &&
 		   (line_len = mg_get_line_len(block_begin, data_size)) != 0) {
-		mg_http_multipart_sub_len(mp_stream, line_len + 2);
+		mg_http_multipart_sub_len(mp_stream, line_len);
 		if (line_len > sizeof(CONTENT_DISPOSITION) &&
 			strncasecmp(block_begin, CONTENT_DISPOSITION,
 						sizeof(CONTENT_DISPOSITION) - 1) == 0) {
@@ -255,6 +257,8 @@ static int mg_http_multipart_process_boundary(struct mg_connection *c) {
 		data_size -= line_len;
 	}
 
+	/* Incomplete headers will be parsed again with the next read. */
+	mp_stream->len = original_len;
 	mp_stream->state = MPS_WAITING_FOR_BOUNDARY;
 
 	return 0;
