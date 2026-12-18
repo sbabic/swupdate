@@ -46,6 +46,17 @@
 #define LWS_DEFAULT_PORT    8080
 #define LWS_MAX_WS_SESSIONS 16
 
+/*
+ * Server-side Digest auth is only available with both
+ * LWS_WITH_HTTP_DIGEST_AUTH and LWS_WITH_HTTP_BASIC_AUTH. The version check
+ * excludes older builds that define these symbols solely for client-side auth.
+ */
+#if defined(LWS_WITH_HTTP_DIGEST_AUTH) && \
+    defined(LWS_WITH_HTTP_BASIC_AUTH) && \
+    LWS_LIBRARY_VERSION_NUMBER >= 5001099
+#define LWS_HAS_SERVER_DIGEST_AUTH 1
+#endif
+
 /* -----------------------------------------------------------------------
  * Message node  (singly-linked list for the WebSocket broadcast queue)
  * --------------------------------------------------------------------- */
@@ -79,6 +90,23 @@ static struct lws_context *g_ctx;
 static bool  s_run_postupdate;
 static const char *s_document_root;   /* set once before lws_create_context */
 static unsigned int s_watchdog_secs;  /* 0 = disabled */
+
+#if defined(LWS_HAS_SERVER_DIGEST_AUTH)
+/*
+ * Digest authentication, mirroring the mongoose backend's
+ * --auth-domain / --global-auth-file options.  It is enforced by the
+ * library at the request gate: s_auth_mount routes every HTTP request to the
+ * "swupdate" protocol only after it met LWSAUTHM_DIGEST_AUTH, and WebSocket
+ * upgrades, which reach the gate separately in libwebsockets, are protected
+ * by the s_auth_ws_pvo protocol options.  All of it is wired up in
+ * start_webserver() before the context is created.
+ */
+static const char                    *s_global_auth_domain;
+static const char                    *s_global_auth_file;
+static struct lws_http_mount          s_auth_mount;
+static struct lws_protocol_vhost_options s_auth_ws_pvo;
+static struct lws_protocol_vhost_options s_auth_ws_pvos[2];
+#endif
 
 static volatile sig_atomic_t s_signo;
 
@@ -658,6 +686,8 @@ struct lws_opts {
 	char *document_root;
 	bool  run_postupdate;
 	unsigned int watchdog_secs;
+	char *global_auth_file;
+	char *auth_domain;
 #ifdef CONFIG_MONGOOSESSL
 	bool  ssl;
 	char *ssl_cert;
@@ -680,6 +710,16 @@ static int lws_settings(void *elem, void __attribute__((__unused__)) *data)
 		       &opts->run_postupdate);
 	GET_FIELD_INT(LIBCFG_PARSER, elem, "timeout",
 		      (int *)&opts->watchdog_secs);
+	GET_FIELD_STRING_RESET(LIBCFG_PARSER, elem, "global-auth-file", tmp);
+	if (strlen(tmp)) {
+		free(opts->global_auth_file);
+		opts->global_auth_file = strdup(tmp);
+	}
+	GET_FIELD_STRING_RESET(LIBCFG_PARSER, elem, "auth-domain", tmp);
+	if (strlen(tmp)) {
+		free(opts->auth_domain);
+		opts->auth_domain = strdup(tmp);
+	}
 #ifdef CONFIG_MONGOOSESSL
 	GET_FIELD_STRING_RESET(LIBCFG_PARSER, elem, "ssl_certificate", tmp);
 	if (strlen(tmp)) {
@@ -699,6 +739,8 @@ static struct option long_options[] = {
 	{ "port",            required_argument, NULL, 'p' },
 	{ "document-root",   required_argument, NULL, 'r' },
 	{ "timeout",         required_argument, NULL, 't' },
+	{ "auth-domain",     required_argument, NULL, '0' },
+	{ "global-auth-file",required_argument, NULL, '1' },
 #ifdef CONFIG_MONGOOSESSL
 	{ "ssl",      no_argument,       NULL, 's' },
 	{ "ssl-cert", required_argument, NULL, 'C' },
@@ -719,7 +761,9 @@ void webserver_print_help(void)
 		"\t  -K, --ssl-key <key>            : key corresponding to the ssl certificate\n"
 #endif
 		"\t  -r, --document-root <path>     : path to document root directory\n"
-		"\t  -t, --timeout                  : timeout to check if connection is lost (default: check disabled)\n",
+		"\t  -t, --timeout                  : timeout to check if connection is lost (default: check disabled)\n"
+		"\t  --auth-domain                  : set authentication domain if any (default: none)\n"
+		"\t  --global-auth-file             : set authentication file if any (default: none)\n",
 		LWS_DEFAULT_PORT);
 }
 
@@ -754,9 +798,9 @@ int start_webserver(const char *cfgfname, int argc, char *argv[])
 	int choice;
 	while ((choice = getopt_long(argc, argv,
 #ifdef CONFIG_MONGOOSESSL
-				     "p:r:t:sC:K:",
+				     "p:r:t:sC:K:0:1:",
 #else
-				     "p:r:t:",
+				     "p:r:t:0:1:",
 #endif
 				     long_options, NULL)) != -1) {
 		switch (choice) {
@@ -769,6 +813,14 @@ int start_webserver(const char *cfgfname, int argc, char *argv[])
 			break;
 		case 't':
 			opts.watchdog_secs = (unsigned int)strtoul(optarg, NULL, 10);
+			break;
+		case '0':
+			free(opts.auth_domain);
+			opts.auth_domain = strdup(optarg);
+			break;
+		case '1':
+			free(opts.global_auth_file);
+			opts.global_auth_file = strdup(optarg);
 			break;
 #ifdef CONFIG_MONGOOSESSL
 		case 's':
@@ -785,6 +837,8 @@ int start_webserver(const char *cfgfname, int argc, char *argv[])
 #endif
 		default:
 			free(opts.document_root);
+			free(opts.auth_domain);
+			free(opts.global_auth_file);
 			return -EINVAL;
 		}
 	}
@@ -793,6 +847,8 @@ int start_webserver(const char *cfgfname, int argc, char *argv[])
 		ERROR("Non-option arguments given to lws, see --help.");
 		webserver_print_help();
 		free(opts.document_root);
+		free(opts.auth_domain);
+		free(opts.global_auth_file);
 #ifdef CONFIG_MONGOOSESSL
 		free(opts.ssl_cert);
 		free(opts.ssl_key);
@@ -825,6 +881,8 @@ int start_webserver(const char *cfgfname, int argc, char *argv[])
 		} else {
 			ERROR("LWS: TLS requires both --ssl-cert and --ssl-key");
 			free(opts.document_root);
+			free(opts.auth_domain);
+			free(opts.global_auth_file);
 			free(opts.ssl_cert);
 			free(opts.ssl_key);
 			return -EINVAL;
@@ -832,12 +890,98 @@ int start_webserver(const char *cfgfname, int argc, char *argv[])
 	}
 #endif
 
+	/*
+	 * Digest authentication, mirroring the mongoose backend:
+	 * --auth-domain and --global-auth-file together protect every
+	 * endpoint (static files, upload, restart, WebSocket).  Both must be
+	 * set; like mongoose, fail closed when one is missing or when the
+	 * build cannot enforce the credentials (libwebsockets without
+	 * server-side Digest auth support).
+	 */
+	if (opts.auth_domain || opts.global_auth_file) {
+#if defined(LWS_HAS_SERVER_DIGEST_AUTH)
+		if (!opts.auth_domain || !opts.global_auth_file) {
+			ERROR("Both auth-domain and global-auth-file must be set, access denied");
+			free(opts.document_root);
+			free(opts.auth_domain);
+			free(opts.global_auth_file);
+#ifdef CONFIG_MONGOOSESSL
+			free(opts.ssl_cert);
+			free(opts.ssl_key);
+#endif
+			return -EINVAL;
+		}
+
+		/*
+		 * auth-domain becomes the Digest realm. It must not contain
+		 * a colon: the htdigest file is "user:realm:HA1hex", and
+		 * libwebsockets refuses vhosts whose Digest realm has one.
+		 */
+		if (strchr(opts.auth_domain, ':')) {
+			ERROR("auth-domain must not contain a colon, access denied");
+			free(opts.document_root);
+			free(opts.auth_domain);
+			free(opts.global_auth_file);
+#ifdef CONFIG_MONGOOSESSL
+			free(opts.ssl_cert);
+			free(opts.ssl_key);
+#endif
+			return -EINVAL;
+		}
+
+		s_global_auth_domain = opts.auth_domain;
+		s_global_auth_file   = opts.global_auth_file;
+
+		/*
+		 * Route every HTTP request through the Digest auth gate. The
+		 * login file has the htdigest format
+		 * "username:realm:HA1hex per line" and the realm must match
+		 * the one the file was created with.
+		 */
+		s_auth_mount.mountpoint            = "/";
+		s_auth_mount.mountpoint_len        = 1;
+		s_auth_mount.origin                = "swupdate";
+		s_auth_mount.origin_protocol       = LWSMPRO_CALLBACK;
+		s_auth_mount.auth_mask             = LWSAUTHM_DIGEST_AUTH;
+		s_auth_mount.basic_auth_login_file = s_global_auth_file;
+		s_auth_mount.basic_auth_realm      = s_global_auth_domain;
+		info.mounts = &s_auth_mount;
+
+		/*
+		 * WebSocket upgrades meet the mount gates separately, so also
+		 * protect them with the protocol's "digest-auth" and "auth-realm"
+		 * pvos; the latter holds the Digest realm.
+		 */
+		s_auth_ws_pvos[0].next  = &s_auth_ws_pvos[1];
+		s_auth_ws_pvos[0].name  = "digest-auth";
+		s_auth_ws_pvos[0].value = s_global_auth_file;
+		s_auth_ws_pvos[1].next  = NULL;
+		s_auth_ws_pvos[1].name  = "auth-realm";
+		s_auth_ws_pvos[1].value = s_global_auth_domain;
+		s_auth_ws_pvo.name      = "swupdate";
+		s_auth_ws_pvo.options   = s_auth_ws_pvos;
+		info.pvo = &s_auth_ws_pvo;
+#else
+		ERROR("libwebsockets was built without server-side Digest auth support, access denied");
+		free(opts.document_root);
+		free(opts.auth_domain);
+		free(opts.global_auth_file);
+#ifdef CONFIG_MONGOOSESSL
+		free(opts.ssl_cert);
+		free(opts.ssl_key);
+#endif
+		return -EINVAL;
+#endif
+	}
+
 	lws_set_log_level(LLL_ERR | LLL_WARN, NULL);
 
 	g_ctx = lws_create_context(&info);
 	if (!g_ctx) {
 		ERROR("LWS: lws_create_context failed");
 		free(opts.document_root);
+		free(opts.auth_domain);
+		free(opts.global_auth_file);
 #ifdef CONFIG_MONGOOSESSL
 		free(opts.ssl_cert);
 		free(opts.ssl_key);
@@ -853,6 +997,8 @@ int start_webserver(const char *cfgfname, int argc, char *argv[])
 		ERROR("LWS: cannot create message thread: %m");
 		lws_context_destroy(g_ctx);
 		free(opts.document_root);
+		free(opts.auth_domain);
+		free(opts.global_auth_file);
 #ifdef CONFIG_MONGOOSESSL
 		free(opts.ssl_cert);
 		free(opts.ssl_key);
@@ -865,6 +1011,8 @@ int start_webserver(const char *cfgfname, int argc, char *argv[])
 		ERROR("LWS: cannot create progress thread: %m");
 		lws_context_destroy(g_ctx);
 		free(opts.document_root);
+		free(opts.auth_domain);
+		free(opts.global_auth_file);
 #ifdef CONFIG_MONGOOSESSL
 		free(opts.ssl_cert);
 		free(opts.ssl_key);
@@ -880,6 +1028,8 @@ int start_webserver(const char *cfgfname, int argc, char *argv[])
 	lws_context_destroy(g_ctx);
 	g_ctx = NULL;
 	free(opts.document_root);
+	free(opts.auth_domain);
+	free(opts.global_auth_file);
 #ifdef CONFIG_MONGOOSESSL
 	free(opts.ssl_cert);
 	free(opts.ssl_key);
