@@ -716,7 +716,6 @@ Webserver command line parameters
 
 Example: ``swupdate -w "-r /www -p 8080"``
 
-Arguments only available with Mongoose are marked with '\#'.
 Mandatory arguments are marked with '\*':
 
 +-------------------------+----------+--------------------------------------------+
@@ -740,11 +739,16 @@ Mandatory arguments are marked with '\*':
 |                         |          | clients stops to send data. If hit, an     |
 |                         |          | update is aborted. Default=0 (unlimited)   |
 +-------------------------+----------+--------------------------------------------+
-| --auth-domain <string>  | string   | \# Set authentication domain               |
+| --auth-domain <string>  | string   | Set authentication domain. Must be set     |
+|                         |          | together with a global authorization file, |
+|                         |          | otherwise access is denied.                |
+|                         |          | lws has to be configured to support server |
+|                         |          | side Digest auth to support this.          |
 |                         |          | Default: none                              |
 +-------------------------+----------+--------------------------------------------+
-| --global-auth-file      | string   | \# Set authentication file if any          |
-|  <string>               |          | Default: none                              |
+| --global-auth-file      | string   | Path to the global authorization file      |
+|  <string>               |          | (htdigest format, see htdigest(1)).        |
+|                         |          | Default: none                              |
 +-------------------------+----------+--------------------------------------------+
 | --allowed-origin        | string   | Origin (scheme://host[:port]) allowed to   |
 |  <string>               |          | upload and restart from a browser. "*"     |
