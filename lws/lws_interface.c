@@ -90,6 +90,7 @@ static struct lws_context *g_ctx;
 static bool  s_run_postupdate;
 static const char *s_document_root;   /* set once before lws_create_context */
 static unsigned int s_watchdog_secs;  /* 0 = disabled */
+static const char *s_allowed_origin;  /* origin allowed to upload / restart */
 
 #if defined(LWS_HAS_SERVER_DIGEST_AUTH)
 /*
@@ -252,6 +253,57 @@ static int spa_fileupload_cb(void *data, const char *name,
 
 
 /* -----------------------------------------------------------------------
+ * Cross-origin protection (upload / restart)
+ * --------------------------------------------------------------------- */
+
+/*
+ * Protect requests changing the state of the device (upload, restart)
+ * against cross-site request forgery: a browser sends the Origin header
+ * with a POST, and it must match the Host the request was sent to.
+ * Clients that are not browsers (curl, scripts) do not send Origin and
+ * are not affected. Behind a reverse proxy changing Host, the expected
+ * origin can be set with allowed-origin ("*" disables the check).
+ */
+static bool lws_http_is_origin_allowed(struct lws *wsi)
+{
+	char origin[256] = "";
+	char host[256] = "";
+	int n;
+
+	if (s_allowed_origin && strcmp(s_allowed_origin, "*") == 0)
+		return true;
+
+	n = lws_hdr_total_length(wsi, WSI_TOKEN_ORIGIN);
+	if (n <= 0)
+		return true;  /* no Origin header: not a browser */
+
+	if (n >= (int)sizeof(origin))
+		return false;
+	lws_hdr_copy(wsi, origin, sizeof(origin), WSI_TOKEN_ORIGIN);
+
+	if (s_allowed_origin)
+		return strcasecmp(origin, s_allowed_origin) == 0;
+
+	/* Origin is scheme://host[:port], "null" for opaque origins */
+	n = lws_hdr_total_length(wsi, WSI_TOKEN_HOST);
+	if (n <= 0 || n >= (int)sizeof(host))
+		return false;
+	lws_hdr_copy(wsi, host, sizeof(host), WSI_TOKEN_HOST);
+
+	if (!strstr(origin, "://"))
+		return false;
+
+	return strcasecmp(strstr(origin, "://") + 3, host) == 0;
+}
+
+static void lws_http_send_origin_rejected(struct lws *wsi)
+{
+	WARN("Cross-origin request rejected");
+	lws_return_http_status(wsi, HTTP_STATUS_FORBIDDEN,
+			       "Cross-origin request not allowed\n");
+}
+
+/* -----------------------------------------------------------------------
  * Unified HTTP + WebSocket callback
  * --------------------------------------------------------------------- */
 
@@ -280,6 +332,13 @@ static int callback_swupdate(struct lws *wsi, enum lws_callback_reasons reason,
 		/* Initialise per-session HTTP state (pss is zero-filled by lws) */
 		pss->ipc_fd = -1;
 		pss->slot   = -1;
+
+		if (is_post && (strcmp(uri, "/upload") == 0 ||
+				strcmp(uri, "/restart") == 0) &&
+		    !lws_http_is_origin_allowed(wsi)) {
+			lws_http_send_origin_rejected(wsi);
+			goto done_http;
+		}
 
 		if (is_post && strcmp(uri, "/upload") == 0) {
 			char ct[256] = "";
@@ -688,6 +747,7 @@ struct lws_opts {
 	unsigned int watchdog_secs;
 	char *global_auth_file;
 	char *auth_domain;
+	char *allowed_origin;
 #ifdef CONFIG_MONGOOSESSL
 	bool  ssl;
 	char *ssl_cert;
@@ -720,6 +780,11 @@ static int lws_settings(void *elem, void __attribute__((__unused__)) *data)
 		free(opts->auth_domain);
 		opts->auth_domain = strdup(tmp);
 	}
+	GET_FIELD_STRING_RESET(LIBCFG_PARSER, elem, "allowed-origin", tmp);
+	if (strlen(tmp)) {
+		free(opts->allowed_origin);
+		opts->allowed_origin = strdup(tmp);
+	}
 #ifdef CONFIG_MONGOOSESSL
 	GET_FIELD_STRING_RESET(LIBCFG_PARSER, elem, "ssl_certificate", tmp);
 	if (strlen(tmp)) {
@@ -741,6 +806,7 @@ static struct option long_options[] = {
 	{ "timeout",         required_argument, NULL, 't' },
 	{ "auth-domain",     required_argument, NULL, '0' },
 	{ "global-auth-file",required_argument, NULL, '1' },
+	{ "allowed-origin",  required_argument, NULL, '2' },
 #ifdef CONFIG_MONGOOSESSL
 	{ "ssl",      no_argument,       NULL, 's' },
 	{ "ssl-cert", required_argument, NULL, 'C' },
@@ -763,7 +829,9 @@ void webserver_print_help(void)
 		"\t  -r, --document-root <path>     : path to document root directory\n"
 		"\t  -t, --timeout                  : timeout to check if connection is lost (default: check disabled)\n"
 		"\t  --auth-domain                  : set authentication domain if any (default: none)\n"
-		"\t  --global-auth-file             : set authentication file if any (default: none)\n",
+		"\t  --global-auth-file             : set authentication file if any (default: none)\n"
+		"\t  --allowed-origin <origin>      : origin allowed to upload / restart, \"*\" for any\n"
+		"\t                                   (default: same as Host)\n",
 		LWS_DEFAULT_PORT);
 }
 
@@ -798,9 +866,9 @@ int start_webserver(const char *cfgfname, int argc, char *argv[])
 	int choice;
 	while ((choice = getopt_long(argc, argv,
 #ifdef CONFIG_MONGOOSESSL
-				     "p:r:t:sC:K:0:1:",
+				     "p:r:t:sC:K:0:1:2:",
 #else
-				     "p:r:t:0:1:",
+				     "p:r:t:0:1:2:",
 #endif
 				     long_options, NULL)) != -1) {
 		switch (choice) {
@@ -822,6 +890,10 @@ int start_webserver(const char *cfgfname, int argc, char *argv[])
 			free(opts.global_auth_file);
 			opts.global_auth_file = strdup(optarg);
 			break;
+		case '2':
+			free(opts.allowed_origin);
+			opts.allowed_origin = strdup(optarg);
+			break;
 #ifdef CONFIG_MONGOOSESSL
 		case 's':
 			opts.ssl = true;
@@ -839,6 +911,7 @@ int start_webserver(const char *cfgfname, int argc, char *argv[])
 			free(opts.document_root);
 			free(opts.auth_domain);
 			free(opts.global_auth_file);
+			free(opts.allowed_origin);
 			return -EINVAL;
 		}
 	}
@@ -849,6 +922,7 @@ int start_webserver(const char *cfgfname, int argc, char *argv[])
 		free(opts.document_root);
 		free(opts.auth_domain);
 		free(opts.global_auth_file);
+		free(opts.allowed_origin);
 #ifdef CONFIG_MONGOOSESSL
 		free(opts.ssl_cert);
 		free(opts.ssl_key);
@@ -859,6 +933,7 @@ int start_webserver(const char *cfgfname, int argc, char *argv[])
 	s_document_root  = opts.document_root ? opts.document_root : "";
 	s_run_postupdate = opts.run_postupdate;
 	s_watchdog_secs  = opts.watchdog_secs;
+	s_allowed_origin = opts.allowed_origin;
 
 	signal(SIGINT,  signal_handler);
 	signal(SIGTERM, signal_handler);
@@ -883,6 +958,7 @@ int start_webserver(const char *cfgfname, int argc, char *argv[])
 			free(opts.document_root);
 			free(opts.auth_domain);
 			free(opts.global_auth_file);
+			free(opts.allowed_origin);
 			free(opts.ssl_cert);
 			free(opts.ssl_key);
 			return -EINVAL;
@@ -905,6 +981,7 @@ int start_webserver(const char *cfgfname, int argc, char *argv[])
 			free(opts.document_root);
 			free(opts.auth_domain);
 			free(opts.global_auth_file);
+			free(opts.allowed_origin);
 #ifdef CONFIG_MONGOOSESSL
 			free(opts.ssl_cert);
 			free(opts.ssl_key);
@@ -922,6 +999,7 @@ int start_webserver(const char *cfgfname, int argc, char *argv[])
 			free(opts.document_root);
 			free(opts.auth_domain);
 			free(opts.global_auth_file);
+			free(opts.allowed_origin);
 #ifdef CONFIG_MONGOOSESSL
 			free(opts.ssl_cert);
 			free(opts.ssl_key);
@@ -966,6 +1044,7 @@ int start_webserver(const char *cfgfname, int argc, char *argv[])
 		free(opts.document_root);
 		free(opts.auth_domain);
 		free(opts.global_auth_file);
+		free(opts.allowed_origin);
 #ifdef CONFIG_MONGOOSESSL
 		free(opts.ssl_cert);
 		free(opts.ssl_key);
@@ -982,6 +1061,7 @@ int start_webserver(const char *cfgfname, int argc, char *argv[])
 		free(opts.document_root);
 		free(opts.auth_domain);
 		free(opts.global_auth_file);
+		free(opts.allowed_origin);
 #ifdef CONFIG_MONGOOSESSL
 		free(opts.ssl_cert);
 		free(opts.ssl_key);
@@ -999,6 +1079,7 @@ int start_webserver(const char *cfgfname, int argc, char *argv[])
 		free(opts.document_root);
 		free(opts.auth_domain);
 		free(opts.global_auth_file);
+		free(opts.allowed_origin);
 #ifdef CONFIG_MONGOOSESSL
 		free(opts.ssl_cert);
 		free(opts.ssl_key);
@@ -1013,6 +1094,7 @@ int start_webserver(const char *cfgfname, int argc, char *argv[])
 		free(opts.document_root);
 		free(opts.auth_domain);
 		free(opts.global_auth_file);
+		free(opts.allowed_origin);
 #ifdef CONFIG_MONGOOSESSL
 		free(opts.ssl_cert);
 		free(opts.ssl_key);
@@ -1030,6 +1112,7 @@ int start_webserver(const char *cfgfname, int argc, char *argv[])
 	free(opts.document_root);
 	free(opts.auth_domain);
 	free(opts.global_auth_file);
+	free(opts.allowed_origin);
 #ifdef CONFIG_MONGOOSESSL
 	free(opts.ssl_cert);
 	free(opts.ssl_key);
