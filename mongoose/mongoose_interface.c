@@ -577,6 +577,7 @@ static void mg_http_send_origin_rejected(struct mg_connection *c)
 static void restart_handler(struct mg_connection *nc, void *ev_data)
 {
 	struct mg_http_message *hm = (struct mg_http_message *) ev_data;
+	struct mg_http_message parsed;
 	ipc_message msg = {};
 
 	if(mg_strcasecmp(hm->method, mg_str("POST")) != 0) {
@@ -585,6 +586,13 @@ static void restart_handler(struct mg_connection *nc, void *ev_data)
 			nc->is_draining = 1;
 		} else
 			mg_http_reply(nc, 405, "Allow: POST\r\n", "%s", "Method Not Allowed\n");
+		return;
+	}
+	/* Mongoose also delivers a partial message when the peer closes. */
+	if (mg_http_get_header(hm, "Content-Length") != NULL &&
+	    (mg_http_parse(hm->head.buf, hm->head.len, &parsed) <= 0 ||
+	     hm->body.len != parsed.body.len)) {
+		mg_http_reply(nc, 400, "", "%s", "Incomplete request body\n");
 		return;
 	}
 
