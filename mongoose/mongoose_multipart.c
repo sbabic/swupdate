@@ -27,6 +27,7 @@ enum mg_http_multipart_stream_state {
 	MPS_WAITING_FOR_BOUNDARY,
 	MPS_WAITING_FOR_CHUNK,
 	MPS_GOT_BOUNDARY,
+	MPS_WAITING_FOR_HTTP_BODY,
 	MPS_FINALIZE,
 	MPS_FINISHED
 };
@@ -325,8 +326,8 @@ static int mg_http_multipart_continue_wait_for_chunk(struct mg_connection *c) {
 		return 0;
 
 	mg_iobuf_del(io, 0, delimiter_len);
-	/* SWUpdate accepts one file per request, including multipart forms. */
-	mp_stream->state = MPS_FINALIZE;
+	/* Finish the first file, but wait for the complete declared HTTP body. */
+	mp_stream->state = MPS_WAITING_FOR_HTTP_BODY;
 	return 1;
 }
 
@@ -361,6 +362,10 @@ static void mg_http_multipart_continue_inner(struct mg_connection *c) {
 				}
 				break;
 			}
+			case MPS_WAITING_FOR_HTTP_BODY:
+				/* Ignore the remaining parts, leaving later requests untouched. */
+				mg_iobuf_del(&c->recv, 0, c->recv.len);
+				return;
 			case MPS_FINALIZE: {
 				mg_http_multipart_finalize(c);
 				return;
@@ -401,6 +406,14 @@ static void mg_http_multipart_continue(struct mg_connection *c) {
 		return;
 	}
 	mp->remaining -= consumed;
+
+	if (mp->state == MPS_WAITING_FOR_HTTP_BODY) {
+		if (body_complete) {
+			mp->state = MPS_FINALIZE;
+			mg_http_multipart_continue_inner(c);
+		}
+		return;
+	}
 
 	if (body_complete && !mp->data_avail && !c->is_draining) {
 		mp->status = -1;

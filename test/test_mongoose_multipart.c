@@ -80,7 +80,7 @@ static void test_file_bytes_survive_every_packet_split(void **state)
 		mp->boundary = mg_strdup(mg_str("XYZ"));
 		assert_non_null(mp->boundary.buf);
 		mp->state = MPS_WAITING_FOR_CHUNK;
-		mp->remaining = SIZE_MAX;
+		mp->remaining = delimiter_end;
 		c.pfn_data = mp;
 		c.recv.align = 64;
 		received_len = ended = 0;
@@ -148,11 +148,38 @@ static void test_first_delimiter_finishes_upload(void **state)
 			assert_null(c.pfn_data);
 			assert_int_equal(received_len, strlen("first"));
 			assert_memory_equal(received, "first", received_len);
-			assert_int_equal(c.recv.len, strlen(second_parts[part]));
-			assert_memory_equal(c.recv.buf, second_parts[part], c.recv.len);
+			assert_int_equal(c.recv.len, 0);
 			mg_iobuf_free(&c.recv);
 		}
 	}
+}
+
+static void test_waits_for_declared_body_after_delimiter(void **state)
+{
+	const char first[] = "file\r\n--XYZ--\r\n";
+	const char rest[] = "epilogueNEXT";
+	struct mg_connection c = {0};
+	struct mg_http_multipart_stream *mp = calloc(1, sizeof(*mp));
+
+	(void)state;
+	assert_non_null(mp);
+	mp->boundary = mg_strdup(mg_str("XYZ"));
+	mp->state = MPS_WAITING_FOR_CHUNK;
+	mp->remaining = sizeof(first) - 1 + strlen("epilogue");
+	c.pfn_data = mp;
+	c.recv.align = 64;
+	received_len = ended = 0;
+	feed(&c, first, sizeof(first) - 1);
+	assert_int_equal(ended, 0);
+	feed(&c, rest, sizeof(rest) - 1);
+	assert_int_equal(ended, 1);
+	assert_int_equal(end_status, 0);
+	assert_null(c.pfn_data);
+	assert_int_equal(received_len, 4);
+	assert_memory_equal(received, "file", 4);
+	assert_int_equal(c.recv.len, 4);
+	assert_memory_equal(c.recv.buf, "NEXT", 4);
+	mg_iobuf_free(&c.recv);
 }
 
 static void test_delimiter_respects_content_length(void **state)
@@ -346,6 +373,7 @@ int main(void)
 	const struct CMUnitTest tests[] = {
 		cmocka_unit_test(test_file_bytes_survive_every_packet_split),
 		cmocka_unit_test(test_first_delimiter_finishes_upload),
+		cmocka_unit_test(test_waits_for_declared_body_after_delimiter),
 		cmocka_unit_test(test_delimiter_respects_content_length),
 		cmocka_unit_test(test_file_length_with_part_headers),
 		cmocka_unit_test(test_reject_missing_content_length),
