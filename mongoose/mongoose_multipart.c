@@ -233,6 +233,14 @@ static int mg_http_multipart_process_boundary(struct mg_connection *c) {
 
 	while (data_size > 0 &&
 		   (line_len = mg_get_line_len(block_begin, data_size)) != 0) {
+		if (memchr(block_begin, '\0', line_len)) {
+			mp_stream->status = -1;
+			mg_http_reply(c, 400, "", "%s", "Invalid multipart header\n");
+			c->pfn_data = mp_stream;
+			c->is_draining = 1;
+			mp_stream->state = MPS_FINALIZE;
+			return 1;
+		}
 		mg_http_multipart_sub_len(mp_stream, line_len);
 		if (line_len > sizeof(CONTENT_DISPOSITION) &&
 			strncasecmp(block_begin, CONTENT_DISPOSITION,
