@@ -683,6 +683,15 @@ static void *broadcast_progress_thread(void __attribute__ ((__unused__)) *data)
 		}
 
 		ret = progress_ipc_receive(&fd, &msg);
+		if (ret == 0)
+			continue;
+		if (ret < 0 && fd < 0) {
+			status = -1;
+			source = -1;
+			step = 0;
+			percent = 0;
+			continue;
+		}
 		if (ret != sizeof(msg))
 			break;
 
