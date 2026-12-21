@@ -43,6 +43,19 @@ endif
 tests-y += InvOptsNoImg
 tests-$(CONFIG_WEBSERVER) += InvOptsCheckWithWeb
 tests-$(CONFIG_WEBSERVER) += WebserverTest
+# ci/test-configs.sh enables these suites for test_defconfig only.
+# LWS can be tested manually with WEBSERVER_API_TESTS=1 while failures remain.
+# Fail explicitly if a selected build cannot run the signed-image fixture.
+ifeq ($(WEBSERVER_API_TESTS),1)
+ifneq ($(CONFIG_WEBSERVER)$(CONFIG_LIBCONFIG)$(CONFIG_RAW)$(CONFIG_SIGNED_IMAGES)$(CONFIG_SIGALG_CMS)$(CONFIG_HW_COMPATIBILITY)$(CONFIG_SSL_IMPL_OPENSSL),yyyyyyy)
+$(error Webserver API tests require WEBSERVER, LIBCONFIG, RAW, SIGNED_IMAGES, SIGALG_CMS, HW_COMPATIBILITY and SSL_IMPL_OPENSSL)
+endif
+ifneq ($(subst ",,$(CONFIG_SOCKET_CTRL_PATH)$(CONFIG_SOCKET_PROGRESS_PATH)),)
+$(error Webserver API tests require empty socket paths for private runtime directories)
+endif
+tests-y += HttpUploadTest
+tests-y += WebSocketProgressTest
+endif
 tests-$(CONFIG_SURICATTA) += InvOptsCheckWithSur
 tests-$(CONFIG_SIGALG_CMS) += InvSigNameCheck
 tests-$(CONFIG_SIGALG_CMS) += ValidSigNameCheck
@@ -168,6 +181,20 @@ quiet_cmd_websrv_test = RUN     $@
 PHONY += WebserverTest
 WebserverTest: FORCE
 	$(call cmd,websrv_test)
+
+quiet_cmd_http_upload_test = RUN     $@
+      cmd_http_upload_test = python3 $(srctree)/scripts/acceptance-tests/test_http_upload.py $(abspath ./swupdate)
+
+PHONY += HttpUploadTest
+HttpUploadTest: FORCE
+	$(call cmd,http_upload_test)
+
+quiet_cmd_websocket_progress_test = RUN     $@
+      cmd_websocket_progress_test = python3 $(srctree)/scripts/acceptance-tests/test_websocket_progress.py $(abspath ./swupdate)
+
+PHONY += WebSocketProgressTest
+WebSocketProgressTest: FORCE
+	$(call cmd,websocket_progress_test)
 
 #
 # invalid option test, suricatta with check

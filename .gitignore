@@ -106,7 +106,9 @@ cscope.*
 #
 # acceptance-tests
 #
-scripts/acceptance-tests
+scripts/acceptance-tests/*
+!scripts/acceptance-tests/test_http_upload.py
+!scripts/acceptance-tests/test_websocket_progress.py
 
 #
 # mischellaneous
