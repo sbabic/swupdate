@@ -1017,6 +1017,42 @@ size_t snescape(char *dst, size_t n, const char *src)
 	memset(dst, 0, n);
 
 	for (int i = 0; src[i] != '\0'; i++) {
+		unsigned char c = (unsigned char)src[i];
+		size_t utf8len = 1;
+
+		/* Never truncate a valid multibyte character. */
+		if (c >= 0xf0 && c <= 0xf4)
+			utf8len = 4;
+		else if (c >= 0xe0 && c <= 0xef)
+			utf8len = 3;
+		else if (c >= 0xc2 && c <= 0xdf)
+			utf8len = 2;
+
+		/* Invalid or incomplete sequences are processed byte by byte. */
+		for (size_t j = 1; j < utf8len; j++) {
+			unsigned char next = (unsigned char)src[i + j];
+
+			if (next < 0x80 || next > 0xbf ||
+			    (j == 1 && ((c == 0xe0 && next < 0xa0) ||
+					(c == 0xed && next > 0x9f) ||
+					(c == 0xf0 && next < 0x90) ||
+					(c == 0xf4 && next > 0x8f)))) {
+				utf8len = 1;
+				break;
+			}
+		}
+
+		if (utf8len > 1 && (len >= n || utf8len >= n - len)) {
+			len += utf8len;
+			i += utf8len - 1;
+			continue;
+		}
+		if (c < 0x20) {
+			if (len < n && n - len > 6)
+				snprintf(dst + len, n - len, "\\u%04x", c);
+			len += 6;
+			continue;
+		}
 		if (src[i] == '\\' || src[i] == '\"') {
 			if (len < n - 2)
 				dst[len] = '\\';
