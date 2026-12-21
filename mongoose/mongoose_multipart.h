@@ -44,6 +44,11 @@ struct mg_http_multipart {
 	 */
 	size_t num_data_consumed;
 	size_t len;
+	/*
+	 * Set if the connection is being closed: the handler is not invoked
+	 * again for this data, so what it does not consume now is lost.
+	 */
+	int closing;
 };
 
 void multipart_upload_handler(struct mg_connection *nc, int ev, void *ev_data);

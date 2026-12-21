@@ -40,6 +40,7 @@ struct mg_http_multipart_stream {
 	int processing_part;
 	int data_avail;
 	int status;
+	int closing;
 	size_t len;
 	size_t remaining; /* HTTP body bytes not yet removed from recv */
 };
@@ -143,6 +144,7 @@ static size_t mg_http_multipart_call_handler(struct mg_connection *c, int ev,
 	mp.num_data_consumed = data_len;
 	mp.len = mp_stream->len;
 	mp.status = mp_stream->status;
+	mp.closing = mp_stream->closing;
 	mg_call(c, ev, &mp);
 	/* mg_http_reply() clears pfn_data; keep the stream until finalization. */
 	c->pfn_data = mp_stream;
@@ -434,12 +436,25 @@ void multipart_upload_handler(struct mg_connection *c, int ev, void *ev_data)
 	if (mp_stream != NULL) {
 		if (ev == MG_EV_CLOSE) {
 			/*
-			 * Multipart message is in progress, but connection is closed.
-			 * Finish part and request with an error flag.
+			 * The connection is closed, but data that the peer sent
+			 * before can still wait in the receive buffer, because
+			 * the handler did not consume it (a busy installer).
+			 * Parse it a last time: the handler is told to take all
+			 * of it, and a request that turns out to be complete is
+			 * finished as such.
 			 */
-			mp_stream->status = -1;
-			mp_stream->state = MPS_FINALIZE;
+			mp_stream->closing = 1;
 			mg_http_multipart_continue(c);
+			/* Finalizing frees the stream and clears pfn_data. */
+			if (c->pfn_data == mp_stream) {
+				/*
+				 * Multipart message is still in progress.
+				 * Finish part and request with an error flag.
+				 */
+				mp_stream->status = -1;
+				mp_stream->state = MPS_FINALIZE;
+				mg_http_multipart_continue(c);
+			}
 		} else if (mp_stream->boundary.len != 0 &&
 			   (ev == MG_EV_READ || ev == MG_EV_HTTP_MSG ||
 			    (ev == MG_EV_POLL && mp_stream->data_avail))) {

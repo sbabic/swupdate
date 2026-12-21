@@ -83,6 +83,7 @@ struct file_upload_state {
 	uint8_t percent;
 	struct mg_timer *timer;
 	uint64_t last_io_time;
+	struct mg_iobuf pending; /* received from a closed connection, not yet taken by the installer */
 };
 
 struct parent_connection_info {
@@ -801,6 +802,47 @@ void mongoose_upload_ok_reply(struct mg_connection *nc,
 	nc->is_draining = 1;
 }
 
+/*
+ * How often data left over from a closed connection is offered to the
+ * installer. The main loop polls every 100 ms, a shorter period has no effect.
+ */
+#define UPLOAD_FLUSH_PERIOD_MS 100
+
+/*
+ * Forwards to the installer the data that a connection left behind when it
+ * was closed, then closes the IPC. Like data of a connection that is still
+ * open, it waits for a busy installer as long as needed: the installer closes
+ * its end of the IPC when it stops, which ends the wait.
+ */
+static void upload_flush_handler(void *fn_data)
+{
+	struct file_upload_state *fus = (struct file_upload_state *) fn_data;
+
+	while (fus->pending.len > 0) {
+		ssize_t written = write(fus->fd, fus->pending.buf, fus->pending.len);
+
+		if (written > 0) {
+			mg_iobuf_del(&fus->pending, 0, (size_t)written);
+			continue;
+		}
+		if (written < 0 && errno == EINTR)
+			continue;
+		if (written == 0 || errno == EAGAIN || errno == EWOULDBLOCK)
+			return; /* Retry on the next period. */
+		/* The installer may have finished and closed IPC already. */
+		if (errno != EPIPE)
+			ERROR("Writing to IPC fails due to %s, %zu bytes of the upload are lost",
+			      strerror(errno), fus->pending.len);
+		break;
+	}
+
+	ipc_end(fus->fd);
+	mg_iobuf_free(&fus->pending);
+	/* Not repeating any more: mongoose removes and frees the timer. */
+	fus->timer->flags = MG_TIMER_AUTODELETE | MG_TIMER_CALLED;
+	free(fus);
+}
+
 static void upload_handler(struct mg_connection *nc, int ev, void *ev_data)
 {
 	struct mg_http_multipart *mp;
@@ -867,7 +909,15 @@ static void upload_handler(struct mg_connection *nc, int ev, void *ev_data)
 			/* Buffered client data can wait on a busy installer. */
 			fus->last_io_time = mg_millis();
 
-			written = write(fus->fd, (char *) mp->part.body.buf, mp->part.body.len);
+			/* Data kept back before must reach the installer first. */
+			if (fus->pending.len > 0) {
+				errno = EAGAIN;
+				written = -1;
+			} else
+				written = write(fus->fd, (char *) mp->part.body.buf, mp->part.body.len);
+			if (written < 0 && mp->closing &&
+			    (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+				written = 0; /* Kept back below. */
 			if (written < 0) {
 				if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
 					break; /* Retry buffered data on the next poll. */
@@ -881,6 +931,22 @@ static void upload_handler(struct mg_connection *nc, int ev, void *ev_data)
 					nc->is_draining = 1;
 					break;
 				}
+			}
+
+			if (mp->closing && (size_t)written < mp->part.body.len) {
+				/*
+				 * The connection is closing and there is no next poll:
+				 * keep what the installer did not take, it is forwarded
+				 * after the connection is gone (upload_flush_handler).
+				 */
+				size_t rest = mp->part.body.len - (size_t)written;
+
+				if (mg_iobuf_add(&fus->pending, fus->pending.len,
+						 mp->part.body.buf + written, rest) != rest) {
+					ERROR("No memory to keep %zu bytes of the upload, they are lost", rest);
+					fus->error_report = true;
+				} else
+					written = (ssize_t)mp->part.body.len;
 			}
 
 			mp->num_data_consumed = written;
@@ -904,14 +970,33 @@ static void upload_handler(struct mg_connection *nc, int ev, void *ev_data)
 			if (!fus)
 				break;
 
+			mp->user_data = NULL;
+			mg_timer_free(&nc->mgr->timers, fus->timer);
+			mg_free(fus->timer);
+			fus->timer = NULL;
+
+			if (fus->pending.len > 0 && !fus->error_report && mp->status == 0) {
+				/*
+				 * The connection is gone after a complete request, but
+				 * the installer has not taken all of its data yet.
+				 * Closing the IPC now would drop that data: forward it
+				 * first, without the connection.
+				 */
+				fus->c = NULL;
+				fus->timer = mg_timer_add(nc->mgr, UPLOAD_FLUSH_PERIOD_MS,
+							  MG_TIMER_REPEAT, upload_flush_handler, fus);
+				if (fus->timer)
+					break;
+				ERROR("No memory to forward %zu bytes of the upload, they are lost",
+				      fus->pending.len);
+			}
+
 			ipc_end(fus->fd);
 
 			if (!fus->error_report && mp->status == 0)
 				mongoose_upload_ok_reply(nc, &mp->part.filename, fus->len);
 
-			mp->user_data = NULL;
-			mg_timer_free(&fus->c->mgr->timers, fus->timer);
-			mg_free(fus->timer);
+			mg_iobuf_free(&fus->pending);
 			free(fus);
 			break;
 	}
