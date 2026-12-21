@@ -273,6 +273,33 @@ static void test_rejected_multipart_ignores_later_read(void **state)
 	assert_null(c.pfn_data);
 }
 
+static void test_upgrade_accepts_legacy_and_arbitrary_paths(void **state)
+{
+	const char *paths[] = {
+		"/ws", "/wss", "/swupdate/wss", "/dashboard/ws",
+		"/swupdate/ws?client=progress", "/upload", "/restart", "/unrelated",
+	};
+
+	(void)state;
+	for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+		char request[512];
+		struct mg_http_message hm;
+		int len = snprintf(request, sizeof(request),
+			"GET %s HTTP/1.1\r\nHost: localhost\r\n"
+			"Upgrade: websocket\r\nConnection: Upgrade\r\n"
+			"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+			"Sec-WebSocket-Version: 13\r\n\r\n", paths[i]);
+
+		assert_true(len > 0 && (size_t)len < sizeof(request));
+		assert_true(mg_http_parse(request, len, &hm) > 0);
+		/* URI choice must not affect an otherwise valid upgrade. */
+		assert_true(websocket_request_valid(&hm));
+		/* Preserving URI compatibility must not permit invalid methods. */
+		hm.method = mg_str("POST");
+		assert_false(websocket_request_valid(&hm));
+	}
+}
+
 int main(void)
 {
 	const struct CMUnitTest tests[] = {
@@ -282,6 +309,7 @@ int main(void)
 		cmocka_unit_test(test_success_reply_only_for_completed_upload),
 		cmocka_unit_test(test_error_reply_preserves_stream_for_cleanup),
 		cmocka_unit_test(test_rejected_multipart_ignores_later_read),
+		cmocka_unit_test(test_upgrade_accepts_legacy_and_arbitrary_paths),
 	};
 
 	return cmocka_run_group_tests(tests, NULL, NULL);

@@ -896,6 +896,46 @@ static void upload_handler(struct mg_connection *nc, int ev, void *ev_data)
 	}
 }
 
+static bool header_has_token(struct mg_str *header, const char *token)
+{
+	struct mg_str remaining, entry;
+
+	if (!header)
+		return false;
+	remaining = *header;
+	while (mg_span(remaining, &entry, &remaining, ',')) {
+		while (entry.len && (entry.buf[0] == ' ' || entry.buf[0] == '\t')) {
+			entry.buf++;
+			entry.len--;
+		}
+		while (entry.len && (entry.buf[entry.len - 1] == ' ' || entry.buf[entry.len - 1] == '\t'))
+			entry.len--;
+		if (mg_strcasecmp(entry, mg_str(token)) == 0)
+			return true;
+	}
+	return false;
+}
+
+static bool websocket_request_valid(struct mg_http_message *hm)
+{
+	struct mg_str *key = mg_http_get_header(hm, "Sec-WebSocket-Key");
+	struct mg_str *version = mg_http_get_header(hm, "Sec-WebSocket-Version");
+	char decoded[19], encoded[25];
+
+	if (mg_strcmp(hm->method, mg_str("GET")) != 0 ||
+	    mg_strcmp(hm->proto, mg_str("HTTP/1.1")) != 0 ||
+	    !mg_http_get_header(hm, "Host") ||
+	    !header_has_token(mg_http_get_header(hm, "Upgrade"), "websocket") ||
+	    !header_has_token(mg_http_get_header(hm, "Connection"), "upgrade") ||
+	    !version || mg_strcmp(*version, mg_str("13")) != 0 ||
+	    !key || key->len != 24 ||
+	    mg_base64_decode(key->buf, key->len, decoded, sizeof(decoded)) != 16)
+		return false;
+
+	mg_base64_encode((const unsigned char *)decoded, 16, encoded, sizeof(encoded));
+	return memcmp(key->buf, encoded, 24) == 0;
+}
+
 static void websocket_handler(struct mg_connection *nc, void *ev_data)
 {
 	struct mg_http_message *hm = (struct mg_http_message *) ev_data;
@@ -916,8 +956,13 @@ static void ev_handler(struct mg_connection *nc, int ev, void *ev_data)
 		bool stale;
 		if (!mg_http_is_authorized(hm, global_auth_domain, global_auth_file, &stale))
 			mg_http_send_digest_auth_request(nc, global_auth_domain, stale);
-		else if (mg_http_get_header(hm, "Sec-WebSocket-Key") != NULL) {
-			if (!mg_http_is_origin_allowed(hm))
+		else if (mg_http_get_header(hm, "Sec-WebSocket-Key") != NULL ||
+			 mg_http_get_header(hm, "Sec-WebSocket-Version") != NULL ||
+			 header_has_token(mg_http_get_header(hm, "Upgrade"), "websocket")) {
+			if (!websocket_request_valid(hm)) {
+				mg_http_reply(nc, 400, "", "%s", "Invalid WebSocket request\n");
+				nc->is_draining = 1;
+			} else if (!mg_http_is_origin_allowed(hm))
 				mg_http_send_origin_rejected(nc);
 			else
 				websocket_handler(nc, ev_data);
