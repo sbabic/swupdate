@@ -450,7 +450,10 @@ void multipart_upload_handler(struct mg_connection *c, int ev, void *ev_data)
 
 	if (ev == MG_EV_READ || ev == MG_EV_HTTP_MSG) {
 		if(mg_strcasecmp(hm->method, mg_str("POST")) != 0) {
-			mg_http_reply(c, 405, "", "%s", "Method Not Allowed\n");
+			if (mg_strcasecmp(hm->method, mg_str("HEAD")) == 0)
+				mg_printf(c, "HTTP/1.1 405 Method Not Allowed\r\nAllow: POST\r\n\r\n");
+			else
+				mg_http_reply(c, 405, "Allow: POST\r\n", "%s", "Method Not Allowed\n");
 			c->is_draining = 1;
 			return;
 		}

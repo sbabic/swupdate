@@ -580,7 +580,11 @@ static void restart_handler(struct mg_connection *nc, void *ev_data)
 	ipc_message msg = {};
 
 	if(mg_strcasecmp(hm->method, mg_str("POST")) != 0) {
-		mg_http_reply(nc, 405, "", "%s", "Method Not Allowed\n");
+		if (mg_strcasecmp(hm->method, mg_str("HEAD")) == 0) {
+			mg_printf(nc, "HTTP/1.1 405 Method Not Allowed\r\nAllow: POST\r\nConnection: close\r\n\r\n");
+			nc->is_draining = 1;
+		} else
+			mg_http_reply(nc, 405, "Allow: POST\r\n", "%s", "Method Not Allowed\n");
 		return;
 	}
 
