@@ -916,8 +916,12 @@ static void ev_handler(struct mg_connection *nc, int ev, void *ev_data)
 		bool stale;
 		if (!mg_http_is_authorized(hm, global_auth_domain, global_auth_file, &stale))
 			mg_http_send_digest_auth_request(nc, global_auth_domain, stale);
-		else if (mg_http_get_header(hm, "Sec-WebSocket-Key") != NULL)
-			websocket_handler(nc, ev_data);
+		else if (mg_http_get_header(hm, "Sec-WebSocket-Key") != NULL) {
+			if (!mg_http_is_origin_allowed(hm))
+				mg_http_send_origin_rejected(nc);
+			else
+				websocket_handler(nc, ev_data);
+		}
 		else if ((mg_match(hm->uri, mg_str("#/restart"), NULL) ||
 			  mg_match(hm->uri, mg_str("#/upload"), NULL)) &&
 			 !mg_http_is_origin_allowed(hm))

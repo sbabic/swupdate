@@ -751,9 +751,16 @@ Mandatory arguments are marked with '\*':
 |                         |          | Default: none                              |
 +-------------------------+----------+--------------------------------------------+
 | --allowed-origin        | string   | Origin (scheme://host[:port]) allowed to   |
-|  <string>               |          | upload and restart from a browser. "*"     |
-|                         |          | disables the check. Default: the Origin    |
-|                         |          | must match the Host header.                |
+|  <string>               |          | upload and restart from a browser. Also    |
+|                         |          | applies to WebSocket progress connections  |
+|                         |          | (currently only with the Mongoose          |
+|                         |          | backend). A dashboard on another origin    |
+|                         |          | must set this option to its origin to      |
+|                         |          | receive progress updates. Required behind  |
+|                         |          | a reverse proxy that changes the Host      |
+|                         |          | header. "*" disables the check. By         |
+|                         |          | default, Origin must match the Host        |
+|                         |          | header.                                    |
 +-------------------------+----------+--------------------------------------------+
 
 systemd Integration
