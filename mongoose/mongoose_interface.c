@@ -1028,8 +1028,6 @@ static void ev_handler(struct mg_connection *nc, int ev, void *ev_data)
 #endif
 	} else if (ev == MG_EV_ERROR) {
 		ERROR("%p %s", nc->fd, (char *) ev_data);
-	} else if (ev == MG_EV_WS_MSG) {
-		mg_iobuf_del(&nc->recv, 0, nc->recv.len);
 	} else if (ev == MG_EV_WAKEUP) {
 		// forward broadcast messages
 		struct mg_str *data = (struct mg_str *) ev_data;
