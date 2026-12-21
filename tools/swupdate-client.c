@@ -104,7 +104,7 @@ static int printstatus(ipc_message *msg)
  */
 static int end(RECOVERY_STATUS status)
 {
-	end_status = (status == SUCCESS) ? EXIT_SUCCESS : EXIT_FAILURE;
+	int result = (status == SUCCESS) ? EXIT_SUCCESS : EXIT_FAILURE;
 
 	fprintf(stdout, "SWUpdate %s\n",
 		status == FAILURE ? "*failed* !" :
@@ -116,11 +116,12 @@ static int end(RECOVERY_STATUS status)
 		msg.data.procmsg.len = 0;
 		if (ipc_postupdate(&msg) != 0 || msg.type != ACK) {
 			fprintf(stderr, "Running post-update failed!\n");
-			end_status = EXIT_FAILURE;
+			result = EXIT_FAILURE;
 		}
 	}
 
 	pthread_mutex_lock(&mymutex);
+	end_status = result;
 	pthread_cond_signal(&cv_end);
 	pthread_mutex_unlock(&mymutex);
 
@@ -137,8 +138,8 @@ static int send_file(const char* filename) {
 		return EXIT_FAILURE;
 	}
 
-	/* May be set non-zero by end() function on failure */
-	end_status = EXIT_SUCCESS;
+	/* end() can run before swupdate_async_start() returns. */
+	end_status = -1;
 
 	struct swupdate_request req;
 	swupdate_prepare_req(&req);
@@ -152,16 +153,15 @@ static int send_file(const char* filename) {
 				end, &req, sizeof(req));
 
 	/* return if we've hit an error scenario */
-	if (rc < 0) {
+	if (rc <= 0) {
 		fprintf(stderr, "swupdate_async_start returns %d\n", rc);
-		pthread_mutex_unlock(&mymutex);
 		close(fd);
 		return EXIT_FAILURE;
 	}
 
-	/* End called, unlock and exit */
 	pthread_mutex_lock(&mymutex);
-	pthread_cond_wait(&cv_end, &mymutex);
+	while (end_status == -1)
+		pthread_cond_wait(&cv_end, &mymutex);
 	pthread_mutex_unlock(&mymutex);
 
 	if (filename)
