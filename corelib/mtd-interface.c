@@ -186,8 +186,9 @@ void mtd_init(void)
 	flash->libmtd = libmtd_open();
 	if (flash->libmtd == NULL) {
 		if (errno == 0)
-			WARN("MTD is not present in the system");
-		WARN("cannot open libmtd");
+			DEBUG("MTD is not present in the system");
+		else
+			WARN("cannot open libmtd: %m");
 	}
 }
 
@@ -277,6 +278,10 @@ void ubi_init(void)
 
 	libubi = libubi_open();
 	if (!libubi) {
+		if (errno == 0)
+			DEBUG("UBI is not present in the system");
+		else
+			WARN("cannot open libubi: %m");
 		return;
 	}
 
@@ -461,7 +466,7 @@ int scan_mtd_devices (void)
 	bool black;
 
 	if (!libmtd) {
-		WARN("MTD is not present on the target");
+		DEBUG("MTD is not present on the target");
 		return -1;
 	}
 	err = mtd_get_info(libmtd, mtd_info);
