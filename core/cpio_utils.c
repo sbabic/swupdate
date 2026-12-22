@@ -385,7 +385,7 @@ static int gunzip_step(void *state, void *buffer, size_t size)
 	int ret;
 	int outlen = 0;
 
-	if (ds->stream_end)
+	if (ds->eof && ds->stream_end)
 		return 0;
 
 	s->strm.next_out = buffer;
@@ -397,7 +397,10 @@ static int gunzip_step(void *state, void *buffer, size_t size)
 				return ret;
 			} else if (ret == 0) {
 				ds->eof = true;
+				if (ds->stream_end)
+					return 0;
 			}
+			ds->stream_end = false;
 			s->strm.avail_in = ret;
 			s->strm.next_in = ds->input;
 		}
@@ -433,7 +436,7 @@ static int xz_step(void* state, void* buffer, size_t size)
 	lzma_ret ret;
 	int outlen = 0;
 
-	if (ds->stream_end)
+	if (ds->eof && ds->stream_end)
 		return 0;
 
 	s->strm.next_out = buffer;
@@ -446,7 +449,10 @@ static int xz_step(void* state, void* buffer, size_t size)
 				return len;
 			} else if (len == 0) {
 				ds->eof = true;
+				if (ds->stream_end)
+					return 0;
 			}
+			ds->stream_end = false;
 			s->strm.avail_in = len;
 			s->strm.next_in = ds->input;
 		}
@@ -490,6 +496,9 @@ static int zstd_step(void* state, void* buffer, size_t size)
 	int ret;
 	ZSTD_outBuffer output = { buffer, size, 0 };
 
+	if (ds->eof && ds->stream_end)
+		return 0;
+
 	do {
 		if (s->input_view.pos == s->input_view.size && !ds->eof) {
 			ret = ds->upstream_step(ds->upstream_state, ds->input, sizeof ds->input);
@@ -497,7 +506,10 @@ static int zstd_step(void* state, void* buffer, size_t size)
 				return ret;
 			} else if (ret == 0) {
 				ds->eof = true;
+				if (ds->stream_end)
+					return 0;
 			}
+			ds->stream_end = false;
 			s->input_view.size = ret;
 			s->input_view.pos = 0;
 		}
@@ -549,7 +561,7 @@ static int lz4_step(void *state, void *buffer, size_t size)
 	size_t produced = 0;
 	int ret;
 
-	if (ds->stream_end)
+	if (ds->eof && ds->stream_end)
 		return 0;
 
 	do {
@@ -559,7 +571,10 @@ static int lz4_step(void *state, void *buffer, size_t size)
 				return ret;
 			} else if (ret == 0) {
 				ds->eof = true;
+				if (ds->stream_end)
+					return 0;
 			}
+			ds->stream_end = false;
 			s->input_src = ds->input;
 			s->input_size = ret;
 			s->input_pos = 0;
@@ -664,7 +679,7 @@ int copyfile(struct swupdate_copy *args)
 #if defined(CONFIG_GUNZIP) || defined(CONFIG_ZSTD) || defined(CONFIG_XZ) || defined(CONFIG_LZ4)
 	struct DecompressState decompress_state = {
 		.upstream_step = NULL, .upstream_state = NULL,
-		.impl_state = NULL
+		.impl_state = NULL, .stream_end = true,
 	};
 
 	DecompressStep decompress_step = NULL;
