@@ -81,6 +81,8 @@ struct bootenv_namespace {
 
 LIST_HEAD(bootenv_namespaces, bootenv_namespace);
 
+#define SWUPDATE_MAX_SIGNATURE_INDEX 4
+
 struct swupdate_cfg {
 	char name[SWUPDATE_GENERAL_STRING_SIZE];
 	char description[SWUPDATE_UPDATE_DESCRIPTION_STRING_SIZE];
@@ -130,6 +132,9 @@ struct swupdate_cfg {
 	char gpg_home_directory[SWUPDATE_GENERAL_STRING_SIZE];
 	char gpgme_protocol[SWUPDATE_GENERAL_STRING_SIZE];
 	int swdesc_max_size;
+#ifdef CONFIG_SIGNED_IMAGES
+	int signature_index;
+#endif
 	/*
 	 * Select which provider is used in case of multiple
 	 * crypto libraries

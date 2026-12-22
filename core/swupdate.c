@@ -426,6 +426,21 @@ static int read_globals_settings(void *elem, void *data)
 {
 	char tmp[SWUPDATE_GENERAL_STRING_SIZE] = "";
 	struct swupdate_cfg *sw = (struct swupdate_cfg *)data;
+#ifdef CONFIG_SIGNED_IMAGES
+	config_setting_t *index = get_child(LIBCFG_PARSER, elem, "signature-index");
+
+	if (index) {
+		int slot = config_setting_type(index) == CONFIG_TYPE_INT ?
+			   config_setting_get_int(index) : -1;
+
+		if (slot < 0 || slot > SWUPDATE_MAX_SIGNATURE_INDEX) {
+			fprintf(stderr, "signature-index must be an integer from 0 to %d\n",
+				SWUPDATE_MAX_SIGNATURE_INDEX);
+			exit(EXIT_FAILURE);
+		}
+		sw->signature_index = slot;
+	}
+#endif
 
 	GET_FIELD_STRING(LIBCFG_PARSER, elem,
 				"bootloader", tmp);

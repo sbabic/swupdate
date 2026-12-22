@@ -128,6 +128,7 @@ CMS_TEST_CODESIGN_SIGNATURES := $(foreach s,$(CMS_TEST_CODESIGN),$(DATADIR)/sign
 
 ifeq ($(CONFIG_SSL_IMPL_OPENSSL),y)
 ifeq ($(CONFIG_SIGALG_CMS),y)
+$(obj)/test_stream_interface.o: $(DATADIR)/signature.cms $(DATADIR)/cms-ca.cert.pem
 $(obj)/test_verify.o: $(DATADIR)/signature.cms $(DATADIR)/cms-ca.cert.pem $(DATADIR)/cms-ca.crl.pem $(DATADIR)/cms-ca.crl.der $(DATADIR)/cms-ca.crl.empty.pem $(DATADIR)/signature-chain.cms $(DATADIR)/cms-chain.crl.pem $(CMS_TEST_CODESIGN_SIGNATURES)
 endif
 endif

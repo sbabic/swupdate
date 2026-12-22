@@ -180,8 +180,11 @@ int parse(struct swupdate_cfg *sw, const char *descfile)
 				   sw->forced_signer_name);
 	free(sigfile);
 
-	if (ret)
+	if (ret) {
+		if (sw->signature_index)
+			ERROR("Verification failed for sw-description.sig%d", sw->signature_index);
 		return ret;
+	}
 
 #endif
 	char *errors[ARRAY_SIZE(parsers)] = {0};

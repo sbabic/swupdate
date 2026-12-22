@@ -62,6 +62,10 @@ static void test_install_info_terminated(void **state)
 #endif
 #endif
 
+#ifdef CONFIG_SIGNED_IMAGES
+#define TEST_STREAM
+#endif
+
 #ifdef TEST_STREAM
 
 static char tmpdir[] = "/tmp/swupdate-test-stream-XXXXXX";
@@ -89,7 +93,7 @@ static void swu_put(struct swu *s, const void *data, size_t len)
 	s->len += len;
 }
 
-#ifdef TEST_SWU
+#if defined(TEST_SWU) || defined(CONFIG_SIGNED_IMAGES)
 static void swu_pad(struct swu *s)
 {
 	static const unsigned char zero[4];
@@ -119,6 +123,9 @@ static void swu_add(struct swu *s, const char *name, const void *data, size_t le
 	swu_pad(s);
 }
 
+#endif
+
+#ifdef TEST_SWU
 static void swu_trailer(struct swu *s)
 {
 	static const unsigned char zero[512];
@@ -482,6 +489,133 @@ static void test_stream_dry_run(void **state)
 
 #endif
 
+#ifdef CONFIG_SIGNED_IMAGES
+#if defined(CONFIG_SIGALG_CMS) && defined(CONFIG_SSL_IMPL_OPENSSL)
+static void test_stream_verify_selected_signature(void **state)
+{
+	struct swupdate_cfg cfg = { .signature_index = 1 };
+	unsigned char *valid = NULL;
+	size_t len = 0;
+
+	(void)state;
+	assert_int_equal(set_dgstlib("opensslCMS"), 0);
+	assert_int_equal(swupdate_dgst_init(&cfg, "test/data/cms-ca.cert.pem"), 0);
+	assert_int_equal(read_file_into_buf("test/data/signature.cms", &valid, &len), 0);
+
+	for (int valid_slot = 0; valid_slot <= 1; valid_slot++) {
+		struct swu s = {0};
+		uint64_t offset = 0;
+		int fd, ret;
+
+		swu_add(&s, SW_DESCRIPTION_SIGNATURE, valid, valid_slot ? 1 : len, false);
+		swu_add(&s, SW_DESCRIPTION_SIGNATURE "1", valid, valid_slot ? len : 1, false);
+		fd = swu_fd(&s);
+		assert_int_equal(extract_signature(fd, &offset, &cfg), 0);
+		ret = swupdate_verify_file(cfg.dgst, path_in_tmp(SW_DESCRIPTION_SIGNATURE),
+					  "test/data/to-be-signed", NULL);
+		assert_int_equal(ret == 0, valid_slot == cfg.signature_index);
+		unlink(path_in_tmp(SW_DESCRIPTION_SIGNATURE));
+		close(fd);
+		swu_free(&s);
+	}
+	free(valid);
+}
+#endif
+
+static void test_stream_additional_signature(void **state)
+{
+	struct swupdate_cfg cfg = {0};
+	struct swu s = {0};
+	uint64_t offset;
+	int fd;
+
+	(void)state;
+	swu_add(&s, SW_DESCRIPTION_SIGNATURE, "legacy", 6, false);
+	swu_add(&s, SW_DESCRIPTION_SIGNATURE "1", "first", 5, false);
+	swu_add(&s, SW_DESCRIPTION_SIGNATURE "2", "selected", 8, false);
+
+	const char *signatures[] = { "legacy", "first", "selected" };
+	for (unsigned int selected = 0; selected < ARRAY_SIZE(signatures); selected++) {
+		cfg.signature_index = selected;
+		offset = 0;
+		fd = swu_fd(&s);
+		assert_int_equal(extract_signature(fd, &offset, &cfg), 0);
+		assert_true(file_equal(path_in_tmp(SW_DESCRIPTION_SIGNATURE),
+				       signatures[selected], strlen(signatures[selected])));
+		close(fd);
+		unlink(path_in_tmp(SW_DESCRIPTION_SIGNATURE));
+	}
+
+	cfg.signature_index = 2;
+	cfg.swdesc_max_size = 8;
+	offset = 0;
+	fd = swu_fd(&s);
+	assert_int_not_equal(extract_signature(fd, &offset, &cfg), 0);
+	close(fd);
+	swu_free(&s);
+
+	cfg.signature_index = 1;
+	cfg.swdesc_max_size = 0;
+	swu_add(&s, SW_DESCRIPTION_SIGNATURE, "legacy", 6, false);
+	swu_add(&s, "payload", "data", 4, false);
+	offset = 0;
+	fd = swu_fd(&s);
+	assert_int_not_equal(extract_signature(fd, &offset, &cfg), 0);
+	close(fd);
+	swu_free(&s);
+
+	swu_add(&s, SW_DESCRIPTION_SIGNATURE, "legacy", 6, false);
+	swu_add(&s, SW_DESCRIPTION_SIGNATURE "1", "bad", 3, true);
+	cfg.signature_index = 1;
+	offset = 0;
+	fd = swu_fd(&s);
+	assert_int_not_equal(extract_signature(fd, &offset, &cfg), 0);
+	unlink(path_in_tmp(SW_DESCRIPTION_SIGNATURE));
+	close(fd);
+	swu_free(&s);
+
+	char *large = calloc(1, ADDITIONAL_SIGNATURE_MAX_SIZE);
+	assert_non_null(large);
+	cfg.signature_index = 1;
+	for (int size = ADDITIONAL_SIGNATURE_MAX_SIZE - 1;
+	     size <= ADDITIONAL_SIGNATURE_MAX_SIZE; size++) {
+		swu_add(&s, SW_DESCRIPTION_SIGNATURE, large, size, false);
+		swu_add(&s, SW_DESCRIPTION_SIGNATURE "1", "first", 5, false);
+		offset = 0;
+		fd = swu_fd(&s);
+		assert_int_equal(extract_signature(fd, &offset, &cfg),
+				 size < ADDITIONAL_SIGNATURE_MAX_SIZE ? 0 : -1);
+		close(fd);
+		unlink(path_in_tmp(SW_DESCRIPTION_SIGNATURE));
+		swu_free(&s);
+	}
+	free(large);
+}
+
+static void test_stream_signature_order(void **state)
+{
+	struct swupdate_cfg cfg = { .signature_index = 1 };
+	struct filehdr entry = { .size = 8 };
+	int next = 2;
+
+	(void)state;
+	strcpy(entry.filename, SW_DESCRIPTION_SIGNATURE "3");
+	assert_int_equal(check_signature_entry(&entry, &next, &cfg), -EINVAL);
+	strcpy(entry.filename, SW_DESCRIPTION_SIGNATURE "2");
+	assert_int_equal(check_signature_entry(&entry, &next, &cfg), 1);
+	strcpy(entry.filename, "payload");
+	assert_int_equal(check_signature_entry(&entry, &next, &cfg), 0);
+	next = SWUPDATE_MAX_SIGNATURE_INDEX;
+	snprintf(entry.filename, sizeof(entry.filename), "%s%d", SW_DESCRIPTION_SIGNATURE, next);
+	entry.size = ADDITIONAL_SIGNATURE_MAX_SIZE;
+	assert_int_equal(check_signature_entry(&entry, &next, &cfg), -EINVAL);
+	entry.size--;
+	assert_int_equal(check_signature_entry(&entry, &next, &cfg), 1);
+	snprintf(entry.filename, sizeof(entry.filename), "%s%d", SW_DESCRIPTION_SIGNATURE, next);
+	assert_int_equal(check_signature_entry(&entry, &next, &cfg), -EINVAL);
+}
+#endif
+
 static void test_stream_cpfiles(void **state)
 {
 	(void)state;
@@ -598,6 +732,13 @@ int main(void)
 {
 	static const struct CMUnitTest tests[] = {
 		cmocka_unit_test(test_install_info_terminated),
+#ifdef CONFIG_SIGNED_IMAGES
+		cmocka_unit_test(test_stream_additional_signature),
+		cmocka_unit_test(test_stream_signature_order),
+#if defined(CONFIG_SIGALG_CMS) && defined(CONFIG_SSL_IMPL_OPENSSL)
+		cmocka_unit_test(test_stream_verify_selected_signature),
+#endif
+#endif
 #ifdef TEST_SWU
 		cmocka_unit_test(test_stream_extract),
 		cmocka_unit_test(test_stream_unknown_file),

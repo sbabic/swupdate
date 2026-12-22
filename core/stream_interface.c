@@ -85,8 +85,13 @@ pthread_cond_t stream_cond = PTHREAD_COND_INITIALIZER;
 
 static struct installer inst;
 
-static int extract_file_to_tmp(int fd, const char *fname, uint64_t *poffs,
-			       bool encrypted, int max_size)
+#ifdef CONFIG_SIGNED_IMAGES
+#define SW_DESCRIPTION_SIGNATURE SW_DESCRIPTION_FILENAME ".sig"
+#define ADDITIONAL_SIGNATURE_MAX_SIZE (1024 * 1024)
+#endif
+
+static int extract_entry(int fd, const char *fname, const char *destination,
+			 uint64_t *poffs, bool encrypted, int max_size, bool numbered)
 {
 	char output_file[MAX_IMAGE_FNAME];
 	struct filehdr fdh;
@@ -107,14 +112,16 @@ static int extract_file_to_tmp(int fd, const char *fname, uint64_t *poffs,
 		goto err;
 	}
 	if (strcmp(fdh.filename, fname)) {
-		TRACE("description file name not the first of the list: %s instead of %s",
-			fdh.filename,
-			fname);
+		if (numbered)
+			ERROR("Expected CPIO entry %s, found %s", fname, fdh.filename);
+		else
+			TRACE("description file name not the first of the list: %s instead of %s",
+			      fdh.filename, fname);
 		goto err;
 	}
-	if (snprintf(output_file, sizeof(output_file), "%s%s", TMPDIR,
-		     fdh.filename) >= (int)sizeof(output_file)) {
-		ERROR("Path too long: %s%s", TMPDIR, fdh.filename);
+	if (destination && snprintf(output_file, sizeof(output_file), "%s%s", TMPDIR,
+				    destination) >= (int)sizeof(output_file)) {
+		ERROR("Path too long: %s%s", TMPDIR, destination);
 		goto err;
 	}
 	if (max_size && fdh.size >= max_size) {
@@ -131,9 +138,11 @@ static int extract_file_to_tmp(int fd, const char *fname, uint64_t *poffs,
 	TRACE("\tfilename %s", fdh.filename);
 	TRACE("\tsize %" PRIu64, fdh.size);
 
-	fdout = openfileoutput(output_file);
-	if (fdout < 0)
-		goto err;
+	if (destination) {
+		fdout = openfileoutput(output_file);
+		if (fdout < 0)
+			goto err;
+	}
 
 	struct swupdate_copy copy = {
 		.fdin = fd,
@@ -143,6 +152,7 @@ static int extract_file_to_tmp(int fd, const char *fname, uint64_t *poffs,
 		.checksum = &checksum,
 		.encrypted = encrypted,
 		.cipher = cipher,
+		.skip_file = !destination,
 	};
 	if (copyfile(&copy) < 0) {
 		goto err;
@@ -160,6 +170,106 @@ err:
 		close(fdout);
 	return ret;
 }
+
+static int extract_file_to_tmp(int fd, const char *fname, uint64_t *poffs,
+			       bool encrypted, int max_size)
+{
+	return extract_entry(fd, fname, fname, poffs, encrypted, max_size, false);
+}
+
+#ifdef CONFIG_SIGNED_IMAGES
+static int additional_signature_max_size(const struct swupdate_cfg *software)
+{
+	return software->swdesc_max_size > 0 ?
+	       min(software->swdesc_max_size, ADDITIONAL_SIGNATURE_MAX_SIZE) :
+	       ADDITIONAL_SIGNATURE_MAX_SIZE;
+}
+
+static int extract_signature(int fd, uint64_t *offset, const struct swupdate_cfg *software)
+{
+	char name[sizeof(SW_DESCRIPTION_SIGNATURE PREPROCVALUE(SWUPDATE_MAX_SIGNATURE_INDEX))];
+
+	if (!software->signature_index)
+		return extract_file_to_tmp(fd, SW_DESCRIPTION_SIGNATURE, offset, false,
+					   software->swdesc_max_size);
+
+	if (extract_entry(fd, SW_DESCRIPTION_SIGNATURE, NULL, offset, false,
+			  additional_signature_max_size(software), true) < 0)
+		return -1;
+
+	for (int i = 1; i <= SWUPDATE_MAX_SIGNATURE_INDEX && i <= software->signature_index; i++) {
+		const char *destination = i == software->signature_index ?
+					  SW_DESCRIPTION_SIGNATURE : NULL;
+		snprintf(name, sizeof(name), "%s%d", SW_DESCRIPTION_SIGNATURE, i);
+		if (extract_entry(fd, name, destination, offset, false,
+				  additional_signature_max_size(software), true) < 0)
+			return -1;
+	}
+	return 0;
+}
+
+static bool is_signature_entry(const char *name)
+{
+	const size_t len = sizeof(SW_DESCRIPTION_SIGNATURE) - 1;
+
+	return !strncmp(name, SW_DESCRIPTION_SIGNATURE, len) &&
+		name[len + strspn(name + len, "0123456789")] == '\0';
+}
+
+static int check_signature_entry(const struct filehdr *hdr, int *next,
+				 const struct swupdate_cfg *software)
+{
+	char name[sizeof(SW_DESCRIPTION_SIGNATURE PREPROCVALUE(SWUPDATE_MAX_SIGNATURE_INDEX))];
+	unsigned int index = *next;
+
+	if (!is_signature_entry(hdr->filename))
+		return 0;
+
+	if (index <= SWUPDATE_MAX_SIGNATURE_INDEX) {
+		snprintf(name, sizeof(name), "%s%u", SW_DESCRIPTION_SIGNATURE, index);
+		if (!strcmp(name, hdr->filename) &&
+		    hdr->size < additional_signature_max_size(software)) {
+			++*next;
+			return 1;
+		}
+	}
+	ERROR("Unexpected or oversized signature entry: %s", hdr->filename);
+	return -EINVAL;
+}
+
+static int skip_signature(int fd, struct filehdr *hdr, uint64_t *offset)
+{
+	uint32_t checksum;
+	struct swupdate_copy copy = {
+		.fdin = fd,
+		.nbytes = hdr->size,
+		.offs = offset,
+		.checksum = &checksum,
+		.skip_file = true,
+	};
+
+	if (copyfile(&copy) < 0 || !swupdate_verify_chksum(checksum, hdr))
+		return -EINVAL;
+	return 0;
+}
+
+static int finish_signature_group(int fd, struct filehdr *hdr, uint64_t *offset,
+				  const struct swupdate_cfg *software)
+{
+	int next = software->signature_index + 1;
+
+	while (!extract_cpio_header(fd, hdr, offset)) {
+		int ret = check_signature_entry(hdr, &next, software);
+
+		if (ret <= 0)
+			return ret;
+		if (skip_signature(fd, hdr, offset) < 0)
+			return -EINVAL;
+	}
+	ERROR("Cannot read CPIO header after signature entries");
+	return -EINVAL;
+}
+#endif
 
 static bool update_transaction_state(struct swupdate_cfg *software, update_state_t newstate)
 {
@@ -180,6 +290,7 @@ static bool update_transaction_state(struct swupdate_cfg *software, update_state
 
 static int extract_files(int fd, struct swupdate_cfg *software)
 {
+	bool have_header = false;
 	int status = STREAM_WAIT_DESCRIPTION;
 	uint64_t offset;
 	struct filehdr fdh;
@@ -218,10 +329,13 @@ static int extract_files(int fd, struct swupdate_cfg *software)
 
 		case STREAM_WAIT_SIGNATURE:
 #ifdef CONFIG_SIGNED_IMAGES
-			snprintf(output_file, sizeof(output_file), "%s.sig", SW_DESCRIPTION_FILENAME);
-			if (extract_file_to_tmp(fd, output_file, &offset, false,
-						software->swdesc_max_size) < 0 )
+			if (extract_signature(fd, &offset, software) < 0)
 				return -1;
+			if (software->signature_index) {
+				if (finish_signature_group(fd, &fdh, &offset, software) < 0)
+					return -1;
+				have_header = true;
+			}
 #endif
 			snprintf(output_file, sizeof(output_file), "%s%s", TMPDIR, SW_DESCRIPTION_FILENAME);
 			if (parse(software, output_file)) {
@@ -240,10 +354,17 @@ static int extract_files(int fd, struct swupdate_cfg *software)
 			break;
 
 		case STREAM_DATA:
-			if (extract_cpio_header(fd, &fdh, &offset)) {
+			if (!have_header && extract_cpio_header(fd, &fdh, &offset)) {
 				ERROR("CPIO HEADER");
 				return -1;
 			}
+			have_header = false;
+#ifdef CONFIG_SIGNED_IMAGES
+			if (software->signature_index && is_signature_entry(fdh.filename)) {
+				ERROR("Misplaced signature entry: %s", fdh.filename);
+				return -1;
+			}
+#endif
 			if (strcmp("TRAILER!!!", fdh.filename) == 0) {
  				/*
 			 	 * Keep reading the cpio padding, if any, up
@@ -457,7 +578,7 @@ static int save_stream(int fdin, struct swupdate_cfg *software)
 	int files = 1;
 
 #ifdef CONFIG_SIGNED_IMAGES
-	files = 2; // sw-description and sw-description.sig
+	files = 2 + software->signature_index;
 #endif
 #ifdef CONFIG_ENCRYPTED_SW_DESCRIPTION
 	encrypted_sw_desc = true;
@@ -486,10 +607,16 @@ static int save_stream(int fdin, struct swupdate_cfg *software)
 		goto no_copy_output;
 	}
 
-	/*
-	 * Copy first two cpio blocks (sw-description and sw-description.sig) into tmpfd
-	 */
-	while (files-- > 0) {
+	for (int entry = 0; entry < files; entry++) {
+		int max_size = software->swdesc_max_size;
+		const char *metadata = SW_DESCRIPTION_FILENAME;
+
+#ifdef CONFIG_SIGNED_IMAGES
+		if (software->signature_index && entry > 0) {
+			max_size = additional_signature_max_size(software);
+			metadata = "SWU signature";
+		}
+#endif
 		len = fill_buffer(fdin, buf, sizeof(struct new_ascii_header));
 		if (len <= 0) {
 			ERROR("Cannot read CPIO header from stream %d: %s",
@@ -522,9 +649,9 @@ static int save_stream(int fdin, struct swupdate_cfg *software)
 		 * This doubles with check in extract_file_to_tmp, but it does not make
 		 * sense to check after having copied everything once in tmpfd...
 		 */
-		if (software->swdesc_max_size && fdh.size >= software->swdesc_max_size) {
-			ERROR("sw-description size (%" PRIu64 ") exceeds configured max of %d, aborting",
-				fdh.size, software->swdesc_max_size);
+		if (max_size && fdh.size >= max_size) {
+			ERROR("%s size (%" PRIu64 ") exceeds configured max of %d, aborting",
+				metadata, fdh.size, max_size);
 			ret = -EINVAL;
 			goto no_copy_output;
 		}
@@ -553,14 +680,11 @@ static int save_stream(int fdin, struct swupdate_cfg *software)
 		goto no_copy_output;
 	}
 #ifdef CONFIG_SIGNED_IMAGES
-	snprintf(output_file, sizeof(output_file), "%s.sig", SW_DESCRIPTION_FILENAME);
-	if (extract_file_to_tmp(tmpfd, output_file, &offset, false,
-				software->swdesc_max_size) < 0 ) {
-		ERROR("Signature cannot be extracted:%s", output_file);
+	if (extract_signature(tmpfd, &offset, software) < 0) {
+		ERROR("Signature cannot be extracted");
 		ret = -EINVAL;
 		goto no_copy_output;
 	}
-
 #endif
 	snprintf(output_file, sizeof(output_file), "%s%s", TMPDIR, SW_DESCRIPTION_FILENAME);
 	if (parse(software, output_file)) {

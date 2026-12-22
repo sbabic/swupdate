@@ -227,8 +227,41 @@ is in GPG_HOMEDIR, while the signing key is found in GPG_KEY.
 Building a signed SWU image
 ---------------------------
 
-There are two files, sw-description and its signature sw-description.sig.
-The signature file must always directly follow the description file.
+Start the archive with ``sw-description``, ``sw-description.sig``, and
+optionally ``sw-description.sig1`` through ``.sig4`` in order without gaps,
+before any payloads. All signatures cover the same manifest.
+
+Index 0 (default) verifies the canonical signature and skips unreferenced
+numbered entries without enforcing slot rules. Index 1-4 verifies only
+the selected slot with the configured provider: no fallback. For example::
+
+   globals : {
+       signature-index = 1;
+       digest-provider = "opensslCMS";
+       ca-path = "/etc/swupdate-cms-ca.pem";
+       cert-purpose = "codeSigning";
+   };
+
+At a nonzero index, every signature including the skipped canonical one
+must be smaller than 1 MiB and any positive ``sw-description-max-size``.
+Four slots allow overlapping key generations without an unbounded scan;
+the size limit bounds bytes read and cached.
+
+With a nonzero index, SWUpdate checks the initial signature group before
+the pre-update command. Later misplaced entries can still fail the update
+after a direct-stream write. With ``-o``, a later validation error can
+leave a rejected archive at the output path.
+
+To retire RSA, ship RSA in the canonical slot and CMS in slot 1, then use
+CMS in both slots to install index 0 once legacy RSA devices no longer
+need new releases. Ship CMS only in the canonical slot once all supported
+devices and recovery paths can use index 0. CMS verification rejects
+RSA-only releases, not older releases with a valid selected CMS signature;
+use ``no-downgrading`` for version policy.
+
+Unsigned builds ignore ``signature-index``. When description encryption
+is enabled, the signatures cover the plaintext description, which is
+decrypted before verification. The signature entries are not encrypted.
 
 Each image inside sw-description must have the attribute "sha256", with the
 SHA256 sum of the image. If an image does not have the sha256 attribute,
