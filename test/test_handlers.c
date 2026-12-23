@@ -329,7 +329,8 @@ static void test_handler_executor(void **state)
 	 * pipe, larger data cannot be transferred, but it does not block
 	 */
 	img = new_image("executor", payload, sizeof(payload));
-	set_prop(img, "cmd", "/bin/true");
+	set_prop(img, "cmd", "/bin/sleep");
+	set_prop(img, "parms", "1");
 	assert_int_equal(run_image_handler(img), 0);
 	free_img(img);
 	size_t biglen = 1024 * 1024;
