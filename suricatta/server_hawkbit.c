@@ -2180,8 +2180,8 @@ static server_op_res_t server_activation_ipc(ipc_message *msg)
 		goto cleanup;
 	}
 
-	if (!json_data) {
-		ERROR("No details are passed, they are mandatory.");
+	if (!json_object_is_type(json_data, json_type_array)) {
+		ERROR("No array of details is passed, it is mandatory.");
 		goto cleanup;
 	}
 	int numdetails = json_object_array_length(json_data);
@@ -2195,6 +2195,10 @@ static server_op_res_t server_activation_ipc(ipc_message *msg)
 		int i;
 		for (i = 0; i < numdetails; i++) {
 			details[i] = json_object_get_string(json_object_array_get_idx(json_data, i));
+			if (!details[i]) {
+				ERROR("Detail %d is null.", i);
+				goto cleanup;
+			}
 			TRACE("Detail %d : %s", i, details[i]);
 		}
 	}
@@ -2262,13 +2266,26 @@ cleanup:
 
 static void server_set_additional_device_attributes_ipc(json_object* json_data)
 {
+	if (!json_object_is_type(json_data, json_type_array)) {
+		ERROR("\"identify\" is not an array, ignored.");
+		return;
+	}
+
 	for (int i = 0; i < json_object_array_length(json_data); ++i) {
 		json_object* attr_obj = json_object_array_get_idx(json_data, i);
+		if (!json_object_is_type(attr_obj, json_type_object)) {
+			WARN("\"identify\" element is not an object, skipped.");
+			continue;
+		}
 		json_object* attr_key_data = json_get_path_key(attr_obj, (const char *[]){"name", NULL});
 		json_object* attr_value_data = json_get_path_key(attr_obj, (const char *[]){"value", NULL});
 
 		const char* key = json_object_get_string(attr_key_data);
 		const char* value = json_object_get_string(attr_value_data);
+		if (!key || !value) {
+			WARN("\"identify\" element without name or value, skipped.");
+			continue;
+		}
 		dict_set_value(&server_hawkbit.configdata, key, value);
 	}
 }
