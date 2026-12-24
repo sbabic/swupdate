@@ -57,6 +57,7 @@ struct swupdate_progress {
 	struct pollfd *conns; /* [0] is the listening socket, then the clients */
 	unsigned int nconns;
 	struct errors_list errs;
+	size_t errs_size; /* sum of the lengths of the collected errors */
 	/* no logging while held, an ERROR() locks it via the progress notifier */
 	pthread_mutex_t lock;
 	bool step_running;
@@ -82,6 +83,7 @@ static void clean_errlist(void) {
 		SIMPLEQ_REMOVE(&progress.errs, err, update_error, next);
 		free(err);
 	}
+	progress.errs_size = 0;
 }
 
 /*
@@ -98,12 +100,32 @@ static void insert_errmsg(const char *msg) {
 	if (!err)
 		return;
 
+	/*
+	 * Only the errors that fit into the progress message are reported:
+	 * drop the oldest ones, so that the list does not grow without limit
+	 * between two updates and the last errors are kept.
+	 */
+	if (strlen(msg) >= sizeof(progress.msg.info)) {
+		free(err);
+		return;
+	}
+	while (!SIMPLEQ_EMPTY(&progress.errs) &&
+	       progress.errs_size + strlen(msg) >= sizeof(progress.msg.info)) {
+		struct update_error *old = SIMPLEQ_FIRST(&progress.errs);
+
+		SIMPLEQ_REMOVE_HEAD(&progress.errs, next);
+		progress.errs_size -= strlen(old->strerr);
+		free(old->strerr);
+		free(old);
+	}
+
 	err->strerr = strdup(msg);
 	if (!err->strerr) {
 		free(err);
 		return;
 	}
 
+	progress.errs_size += strlen(msg);
 	SIMPLEQ_INSERT_TAIL(&progress.errs, err, next);
 }
 
