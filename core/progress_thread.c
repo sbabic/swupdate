@@ -115,35 +115,33 @@ static void create_json_with_errors(void)
 {
 	struct swupdate_progress *pprog = &progress;
 	struct update_error *err;
-	struct update_error *err_tmp;
-	unsigned int len = 0;
-	unsigned int available = sizeof(pprog->msg.info) - strlen("[]");
-	bool first = true;
 	char *buf = pprog->msg.info;
+	const size_t size = sizeof(pprog->msg.info);
+	char escaped[PRINFOSIZE];
+	bool first = true;
+	size_t used, len;
 
-	SIMPLEQ_FOREACH_SAFE(err, &progress.errs, next, err_tmp) {
+	used = snprintf(buf, size, "{ \"errors\": [");
+
+	SIMPLEQ_FOREACH(err, &progress.errs, next) {
+		if (!err->strerr)
+			continue;
+		len = snescape(escaped, sizeof(escaped), err->strerr);
+		if (len >= sizeof(escaped))
+			continue;
 		/*
-		 * Do not truncate in the buffer, check in advance if string
-		 * can be copied
+		 * Do not truncate a message: skip it if it does not fit
+		 * together with the separator, the quotes, the closing
+		 * "]}" and the terminator.
 		 */
-
-		if (err->strerr && (available - strlen(err->strerr) - 3) > 0) {
-			const char *format;
-			if (first) {
-				format = "{ \"errors\": [\"%s\"";
-				first = false;
-			} else
-				format = ",\"%s\"";
-
-			len = snprintf(buf, available -3, format, err->strerr);
-			available -= len;
-			buf += len;
-		}
+		if (used + (first ? 0 : 1) + len + 2 + 2 >= size)
+			continue;
+		used += snprintf(buf + used, size - used, "%s\"%s\"",
+				 first ? "" : ",", escaped);
+		first = false;
 	}
-	*buf++ = ']';
-	*buf++ = '}';
-	*buf++ = '\0';
-	pprog->msg.infolen = strlen(pprog->msg.info);
+	snprintf(buf + used, size - used, "]}");
+	pprog->msg.infolen = strlen(buf);
 }
 
 /*
