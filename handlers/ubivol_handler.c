@@ -285,7 +285,9 @@ static int update_volume(libubi_t libubi, struct img_type *img,
 			img->fname, bytes);
 	if (copyimage(&fdout, img, NULL) < 0) {
 		ERROR("Error copying extracted file");
-		err = -1;
+		/* never activate a volume that was not written correctly */
+		close(fdout);
+		return -1;
 	}
 
 	/* handle replace */
