@@ -24,8 +24,23 @@ quiet_cmd_swu_check_inv_suricatta = RUN     $@
 quiet_cmd_mkswu = MKSWU   $@
       cmd_mkswu = mkdir -p $(dir $@); cd $(dir $<); for l in $(patsubst $(dir $<)%,%,$(filter-out FORCE,$^)); do echo "$$l"; done | cpio -ov -H crc > $(objtree)/$@
 
+# With CONFIG_CMS_REQUIRE_HYBRID_PQC, sw-description gets a second, ML-DSA
+# signer from the same CA and with the same name (forced-signer-name tests)
+ifeq ($(CONFIG_CMS_REQUIRE_HYBRID_PQC),y)
+pqc_signer := $(obj)/signer-pqc.pem
+sign_desc_pqc := -signer $(pqc_signer) -md sha512
+endif
+
 quiet_cmd_sign_desc = SIGN    $@
-      cmd_sign_desc = openssl cms -sign -in $< -out $@ -signer $(obj)/signer.pem -outform DER -nosmimecap -binary
+      cmd_sign_desc = openssl cms -sign -in $< -out $@ -signer $(obj)/signer.pem $(sign_desc_pqc) -outform DER -nosmimecap -binary
+
+quiet_cmd_pqc_signer = GEN     $@
+      cmd_pqc_signer = openssl req -new -newkey ML-DSA-65 -nodes -keyout $@.key -out $@.csr \
+		-subj "/C=UK/CN=OpenSSL test S\/MIME signer 1/emailAddress=test1@openssl.org" > /dev/null 2>&1 && \
+	printf "basicConstraints=CA:FALSE\n" > $@.ext && \
+	openssl x509 -req -in $@.csr -CA $(obj)/cacert.pem -CAkey $(obj)/cakey.pem -days 3650 \
+		-extfile $@.ext -out $@.crt > /dev/null 2>&1 && \
+	cat $@.key $@.crt > $@ && rm -f $@.key $@.csr $@.ext $@.crt
 
 URL = https://raw.githubusercontent.com/openssl/openssl/master/demos/cms
 quiet_cmd_download = GET     $@
@@ -203,11 +218,14 @@ PHONY += InvOptsCheckWithSur
 InvOptsCheckWithSur: FORCE $(if $(CONFIG_SIGALG_CMS), $(obj)/cacert.pem)
 	$(call cmd,swu_check_inv_suricatta)
 
-clean-files += signer.pem cacert.pem
-$(obj)/signer.pem $(obj)/cacert.pem:
+clean-files += signer.pem cacert.pem cakey.pem signer-pqc.pem
+$(obj)/signer.pem $(obj)/cacert.pem $(obj)/cakey.pem:
 	$(call cmd,download)
 
-%/sw-description.sig :: %/sw-description $(obj)/signer.pem
+$(obj)/signer-pqc.pem: $(obj)/cacert.pem $(obj)/cakey.pem
+	$(call cmd,pqc_signer)
+
+%/sw-description.sig :: %/sw-description $(obj)/signer.pem $(pqc_signer)
 	$(call cmd,sign_desc)
 
 

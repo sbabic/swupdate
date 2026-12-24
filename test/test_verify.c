@@ -242,6 +242,40 @@ static void test_verify_cms_codesign_no_keyusage(void **state)
 	assert_int_equal(verify_codesign(DATADIR "signature-codesign_no_ku.cms"), 0);
 }
 #endif
+
+#if defined(CONFIG_CMS_REQUIRE_HYBRID_PQC)
+/*
+ * The other CMS signatures have a classic and a post-quantum signer, see
+ * test/Makefile: a signature with only one of them must be rejected
+ */
+static int verify_hybrid(const char *signature)
+{
+	int error;
+	struct swupdate_cfg config;
+
+	memset(&config, 0, sizeof(config));
+	select_cms_provider(&config);
+	error = swupdate_dgst_init(&config, DATADIR "cms-ca.cert.pem");
+	assert_int_equal(error, 0);
+
+	return swupdate_verify_file(config.dgst, signature,
+		DATADIR "to-be-signed", NULL);
+}
+
+static void test_verify_cms_hybrid_classic_only(void **state)
+{
+	(void)state;
+
+	assert_int_not_equal(verify_hybrid(DATADIR "signature-classic.cms"), 0);
+}
+
+static void test_verify_cms_hybrid_pqc_only(void **state)
+{
+	(void)state;
+
+	assert_int_not_equal(verify_hybrid(DATADIR "signature-pqc.cms"), 0);
+}
+#endif
 #endif
 
 int main(void)
@@ -265,6 +299,10 @@ int main(void)
 		cmocka_unit_test(test_verify_cms_codesign_keyusage),
 		cmocka_unit_test(test_verify_cms_codesign_keyusage_no_digitalsignature),
 		cmocka_unit_test(test_verify_cms_codesign_no_keyusage),
+#endif
+#if defined(CONFIG_CMS_REQUIRE_HYBRID_PQC)
+		cmocka_unit_test(test_verify_cms_hybrid_classic_only),
+		cmocka_unit_test(test_verify_cms_hybrid_pqc_only),
 #endif
 #endif
 	};

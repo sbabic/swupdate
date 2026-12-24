@@ -126,10 +126,32 @@ $(obj)/test_verify.o: PREPARE_DATA $(DATADIR)/signature $(DATADIR)/signing-pubke
 CMS_TEST_CODESIGN := codesign codesign_no_ds codesign_no_ku
 CMS_TEST_CODESIGN_SIGNATURES := $(foreach s,$(CMS_TEST_CODESIGN),$(DATADIR)/signature-$(s).cms)
 
+# With CONFIG_CMS_REQUIRE_HYBRID_PQC, a signature verifies only with a
+# classic and a post-quantum signer: each CMS test signature gets a second,
+# ML-DSA signer cms-<name>-pqc from the CA of its classic signer, so the
+# tests still check what they are written for. A signature with only one
+# of them must be rejected.
+ifeq ($(CONFIG_CMS_REQUIRE_HYBRID_PQC),y)
+CMS_TEST_HYBRID_SIGNATURES := $(DATADIR)/signature-classic.cms $(DATADIR)/signature-pqc.cms
+cms_pqc_signer = -signer $(DATADIR)/cms-$(1)-pqc.cert.pem \
+	-inkey $(DATADIR)/cms-$(1)-pqc.key.pem -md sha512
+# $(1): name, $(2): CA configuration, $(3): extensions
+cms_pqc_gen = openssl req -new -newkey ML-DSA-65 -nodes \
+		-keyout $(DATADIR)/cms-$(1)-pqc.key.pem -out $(DATADIR)/cms-$(1)-pqc.csr.pem \
+		-subj "/CN=SWUpdate Test PQC Signer $(1)" > /dev/null 2>&1 && \
+	openssl ca -batch -config $(2) $(3) \
+		-in $(DATADIR)/cms-$(1)-pqc.csr.pem -out $(DATADIR)/cms-$(1)-pqc.cert.pem \
+		-days 365 > /dev/null 2>&1
+endif
+CMS_TEST_SIGNATURES := $(DATADIR)/signature.cms $(DATADIR)/cms-ca.cert.pem \
+	$(DATADIR)/cms-ca.crl.pem $(DATADIR)/cms-ca.crl.der $(DATADIR)/cms-ca.crl.empty.pem \
+	$(DATADIR)/signature-chain.cms $(DATADIR)/cms-chain.crl.pem \
+	$(CMS_TEST_CODESIGN_SIGNATURES) $(CMS_TEST_HYBRID_SIGNATURES)
+
 ifeq ($(CONFIG_SSL_IMPL_OPENSSL),y)
 ifeq ($(CONFIG_SIGALG_CMS),y)
 $(obj)/test_stream_interface.o: $(DATADIR)/signature.cms $(DATADIR)/cms-ca.cert.pem
-$(obj)/test_verify.o: $(DATADIR)/signature.cms $(DATADIR)/cms-ca.cert.pem $(DATADIR)/cms-ca.crl.pem $(DATADIR)/cms-ca.crl.der $(DATADIR)/cms-ca.crl.empty.pem $(DATADIR)/signature-chain.cms $(DATADIR)/cms-chain.crl.pem $(CMS_TEST_CODESIGN_SIGNATURES)
+$(obj)/test_verify.o: $(CMS_TEST_SIGNATURES)
 endif
 endif
 
@@ -149,7 +171,7 @@ CMS_TEST_CA_DIR := $(DATADIR)/cms-test-ca
 CMS_TEST_CA_CONFIG := $(CMS_TEST_CA_DIR)/openssl.cnf
 CMS_TEST_INTERMEDIATE_CA_CONFIG := $(CMS_TEST_CA_DIR)/intermediate-openssl.cnf
 
-$(DATADIR)/signature.cms $(DATADIR)/cms-ca.cert.pem $(DATADIR)/cms-ca.crl.pem $(DATADIR)/cms-ca.crl.der $(DATADIR)/cms-ca.crl.empty.pem $(DATADIR)/signature-chain.cms $(DATADIR)/cms-chain.crl.pem $(CMS_TEST_CODESIGN_SIGNATURES) &: $(DATADIR)/to-be-signed $(CMS_TEST_CA_CONFIG) $(CMS_TEST_INTERMEDIATE_CA_CONFIG) | PREPARE_DATA
+$(CMS_TEST_SIGNATURES) &: $(DATADIR)/to-be-signed $(CMS_TEST_CA_CONFIG) $(CMS_TEST_INTERMEDIATE_CA_CONFIG) | PREPARE_DATA
 	$(if $(Q),@echo "  GEN     CMS/CRL test data")
 	$(Q)mkdir -p $(CMS_TEST_CA_DIR)
 	$(Q)find $(CMS_TEST_CA_DIR) -mindepth 1 ! -name openssl.cnf ! -name intermediate-openssl.cnf -exec rm -rf {} +
@@ -168,9 +190,18 @@ $(DATADIR)/signature.cms $(DATADIR)/cms-ca.cert.pem $(DATADIR)/cms-ca.crl.pem $(
 	$(Q)openssl ca -batch -config $(CMS_TEST_CA_CONFIG) \
 		-in $(DATADIR)/cms-signer.csr.pem -out $(DATADIR)/cms-signer.cert.pem \
 		-days 365 > /dev/null 2>&1
+	$(if $(CMS_TEST_HYBRID_SIGNATURES),$(Q)$(call cms_pqc_gen,signer,$(CMS_TEST_CA_CONFIG)))
+	$(if $(CMS_TEST_HYBRID_SIGNATURES),$(Q)$(call cms_pqc_gen,codesign,$(CMS_TEST_CA_CONFIG),-extensions codesign_cert))
 	$(Q)openssl cms -sign -in $(DATADIR)/to-be-signed -out $(DATADIR)/signature.cms \
 		-signer $(DATADIR)/cms-signer.cert.pem -inkey $(DATADIR)/cms-signer.key.pem \
-		-outform DER -nosmimecap -binary > /dev/null 2>&1
+		$(call cms_pqc_signer,signer) -outform DER -nosmimecap -binary > /dev/null 2>&1
+	$(if $(CMS_TEST_HYBRID_SIGNATURES),$(Q)openssl cms -sign -in $(DATADIR)/to-be-signed \
+		-out $(DATADIR)/signature-classic.cms \
+		-signer $(DATADIR)/cms-signer.cert.pem -inkey $(DATADIR)/cms-signer.key.pem \
+		-outform DER -nosmimecap -binary > /dev/null 2>&1)
+	$(if $(CMS_TEST_HYBRID_SIGNATURES),$(Q)openssl cms -sign -in $(DATADIR)/to-be-signed \
+		-out $(DATADIR)/signature-pqc.cms $(call cms_pqc_signer,signer) \
+		-outform DER -nosmimecap -binary > /dev/null 2>&1)
 	$(Q)openssl req -new -newkey rsa:2048 -nodes \
 		-keyout $(DATADIR)/cms-intermediate.key.pem -out $(DATADIR)/cms-intermediate.csr.pem \
 		-subj "/CN=SWUpdate Test Intermediate CA" > /dev/null 2>&1
@@ -187,9 +218,10 @@ $(DATADIR)/signature.cms $(DATADIR)/cms-ca.cert.pem $(DATADIR)/cms-ca.crl.pem $(
 	$(Q)openssl ca -batch -config $(CMS_TEST_INTERMEDIATE_CA_CONFIG) \
 		-in $(DATADIR)/cms-chain-signer.csr.pem -out $(DATADIR)/cms-chain-signer.cert.pem \
 		-days 365 > /dev/null 2>&1
+	$(if $(CMS_TEST_HYBRID_SIGNATURES),$(Q)$(call cms_pqc_gen,chain,$(CMS_TEST_INTERMEDIATE_CA_CONFIG)))
 	$(Q)openssl cms -sign -in $(DATADIR)/to-be-signed -out $(DATADIR)/signature-chain.cms \
 		-signer $(DATADIR)/cms-chain-signer.cert.pem -inkey $(DATADIR)/cms-chain-signer.key.pem \
-		-certfile $(DATADIR)/cms-intermediate.cert.pem -outform DER -nosmimecap -binary > /dev/null 2>&1
+		$(call cms_pqc_signer,chain) -certfile $(DATADIR)/cms-intermediate.cert.pem -outform DER -nosmimecap -binary > /dev/null 2>&1
 	$(Q)for s in $(CMS_TEST_CODESIGN); do \
 		openssl req -new -newkey rsa:2048 -nodes \
 			-keyout $(DATADIR)/cms-$$s.key.pem -out $(DATADIR)/cms-$$s.csr.pem \
@@ -199,7 +231,7 @@ $(DATADIR)/signature.cms $(DATADIR)/cms-ca.cert.pem $(DATADIR)/cms-ca.crl.pem $(
 			-days 365 > /dev/null 2>&1 && \
 		openssl cms -sign -in $(DATADIR)/to-be-signed -out $(DATADIR)/signature-$$s.cms \
 			-signer $(DATADIR)/cms-$$s.cert.pem -inkey $(DATADIR)/cms-$$s.key.pem \
-			-outform DER -nosmimecap -binary > /dev/null 2>&1 || exit 1; \
+			$(call cms_pqc_signer,codesign) -outform DER -nosmimecap -binary > /dev/null 2>&1 || exit 1; \
 	done
 	$(Q)openssl ca -gencrl -config $(CMS_TEST_CA_CONFIG) \
 		-out $(DATADIR)/cms-ca.crl.empty.pem > /dev/null 2>&1
