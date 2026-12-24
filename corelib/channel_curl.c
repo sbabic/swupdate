@@ -371,6 +371,10 @@ channel_op_res_t channel_map_http_code(channel_t *this, long *http_response_code
 		curlrc = curl_easy_getinfo(channel_curl->handle, CURLINFO_REDIRECT_URL,
 					   &url);
 		if (curlrc == CURLE_OK) {
+			if (!url) {
+				ERROR("Server sent a redirect without Location.");
+				return CHANNEL_EBADMSG;
+			}
 			if (channel_curl->redirect_url)
 				free(channel_curl->redirect_url);
 			channel_curl->redirect_url = strdup(url);
