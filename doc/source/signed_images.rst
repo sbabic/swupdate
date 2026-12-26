@@ -340,10 +340,12 @@ it is not possible to disable the check at runtime.
 For RSA and CMS signing, the -k parameter (public key file) is mandatory and the program stops 
 if the public key is not passed. For CMS signing, CONFIG_SIGALG_CMS needs to be enabled.
 
-When using CMS with OpenSSL, revocation checking can be enabled by passing
-``--crl-path`` to SWUpdate. The file may contain one or more CRLs in PEM format,
-or a single CRL in DER format. If the signer certificate is revoked,
-verification fails.
+When using CMS with OpenSSL or mbedTLS, revocation checking can be enabled by
+passing ``--crl-path`` to SWUpdate. The file may contain one or more CRLs in PEM
+format, or a single CRL in DER format. If the signer certificate is revoked,
+verification fails, and it fails as well if the file has no CRL of the issuer
+of the signer certificate. The wolfSSL backend does not support CRLs: SWUpdate
+does not start if ``--crl-path`` is set with it.
 
 ::
 
@@ -364,6 +366,8 @@ with ``X509_V_FLAG_CRL_CHECK_ALL``.
 By default, SWUpdate sets only ``X509_V_FLAG_CRL_CHECK``. To enable
 full-chain checks, pass ``--crl-check-all`` (or set
 ``crl-check-all = true`` in the ``globals`` section of ``swupdate.cfg``).
+With mbedTLS, the intermediate CAs must be in the file passed with ``-k``;
+``--crl-check-all`` checks them against the CRLs, too.
 
 ::
 

@@ -18,6 +18,7 @@
  * Foundation, Inc.
  */
 
+#include <errno.h>
 #include <setjmp.h>
 #include <stdarg.h>
 #include <stddef.h>
@@ -276,6 +277,102 @@ static void test_verify_cms_hybrid_pqc_only(void **state)
 	assert_int_not_equal(verify_hybrid(DATADIR "signature-pqc.cms"), 0);
 }
 #endif
+#if defined(CONFIG_SSL_IMPL_MBEDTLS) || defined(CONFIG_SSL_IMPL_WOLFSSL)
+/*
+ * The PKCS#7 backends of mbedTLS and wolfSSL with the test data of the
+ * OpenSSL backend
+ */
+static int verify_with(const char *provider, const char *crl,
+		unsigned int purpose, const char *signature)
+{
+	struct swupdate_cfg config;
+	int error;
+
+	memset(&config, 0, sizeof(config));
+	strlcpy(config.digest_provider, provider, sizeof(config.digest_provider));
+	assert_int_equal(set_dgstlib(config.digest_provider), 0);
+	if (crl)
+		strlcpy(config.crlfname, crl, sizeof(config.crlfname));
+	config.cert_purpose = purpose;
+	error = swupdate_dgst_init(&config, DATADIR "cms-ca.cert.pem");
+	if (error)
+		return error;
+
+	return swupdate_verify_file(config.dgst, signature,
+		DATADIR "to-be-signed", NULL);
+}
+
+#ifndef CONFIG_CMS_IGNORE_CERTIFICATE_PURPOSE
+static void check_purpose(const char *provider)
+{
+	unsigned int code = CERT_PURPOSE_CODE_SIGN, email = CERT_PURPOSE_EMAIL_PROT;
+
+	assert_int_equal(verify_with(provider, NULL, code,
+		DATADIR "signature-codesign.cms"), 0);
+	assert_int_equal(verify_with(provider, NULL, code,
+		DATADIR "signature-codesign_no_ku.cms"), 0);
+	assert_int_not_equal(verify_with(provider, NULL, code,
+		DATADIR "signature-codesign_no_ds.cms"), 0);
+	/* emailProtection signer, codeSigning signer */
+	assert_int_not_equal(verify_with(provider, NULL, code,
+		DATADIR "signature.cms"), 0);
+	assert_int_not_equal(verify_with(provider, NULL, email,
+		DATADIR "signature-codesign.cms"), 0);
+}
+#endif
+#endif
+
+#if defined(CONFIG_SSL_IMPL_MBEDTLS)
+static void test_verify_mbedtls_crl(void **state)
+{
+	const char *p = "pkcs#7mbedtls";
+
+	(void)state;
+
+	assert_int_equal(verify_with(p, NULL, 0, DATADIR "signature.cms"), 0);
+	assert_int_equal(verify_with(p, DATADIR "cms-ca.crl.empty.pem", 0,
+		DATADIR "signature.cms"), 0);
+	/* the signer of signature.cms is revoked */
+	assert_int_not_equal(verify_with(p, DATADIR "cms-ca.crl.pem", 0,
+		DATADIR "signature.cms"), 0);
+	assert_int_not_equal(verify_with(p, DATADIR "cms-ca.crl.der", 0,
+		DATADIR "signature.cms"), 0);
+	assert_int_not_equal(verify_with(p, DATADIR "no-such.crl.pem", 0,
+		DATADIR "signature.cms"), 0);
+}
+
+#ifndef CONFIG_CMS_IGNORE_CERTIFICATE_PURPOSE
+static void test_verify_mbedtls_purpose(void **state)
+{
+	(void)state;
+
+	check_purpose("pkcs#7mbedtls");
+}
+#endif
+#endif
+
+#if defined(CONFIG_SSL_IMPL_WOLFSSL)
+static void test_verify_wolfssl_crl(void **state)
+{
+	const char *p = "pkcs#7WolfSSL";
+
+	(void)state;
+
+	assert_int_equal(verify_with(p, NULL, 0, DATADIR "signature.cms"), 0);
+	/* not supported: refused instead of ignored */
+	assert_int_equal(verify_with(p, DATADIR "cms-ca.crl.empty.pem", 0,
+		DATADIR "signature.cms"), -ENOTSUP);
+}
+
+#ifndef CONFIG_CMS_IGNORE_CERTIFICATE_PURPOSE
+static void test_verify_wolfssl_purpose(void **state)
+{
+	(void)state;
+
+	check_purpose("pkcs#7WolfSSL");
+}
+#endif
+#endif
 #endif
 
 int main(void)
@@ -303,6 +400,18 @@ int main(void)
 #if defined(CONFIG_CMS_REQUIRE_HYBRID_PQC)
 		cmocka_unit_test(test_verify_cms_hybrid_classic_only),
 		cmocka_unit_test(test_verify_cms_hybrid_pqc_only),
+#endif
+#if defined(CONFIG_SSL_IMPL_MBEDTLS)
+		cmocka_unit_test(test_verify_mbedtls_crl),
+#ifndef CONFIG_CMS_IGNORE_CERTIFICATE_PURPOSE
+		cmocka_unit_test(test_verify_mbedtls_purpose),
+#endif
+#endif
+#if defined(CONFIG_SSL_IMPL_WOLFSSL)
+		cmocka_unit_test(test_verify_wolfssl_crl),
+#ifndef CONFIG_CMS_IGNORE_CERTIFICATE_PURPOSE
+		cmocka_unit_test(test_verify_wolfssl_purpose),
+#endif
 #endif
 #endif
 	};
