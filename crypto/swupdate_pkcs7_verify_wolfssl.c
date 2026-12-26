@@ -20,6 +20,7 @@
 #include "util.h"
 #include "swupdate_crypto.h"
 #include <wolfssl/openssl/pkcs7.h>
+#include <wolfssl/openssl/x509v3.h>
 #include <wolfssl/wolfcrypt/asn.h>
 
 #ifndef PKCS7_BINARY
@@ -140,33 +141,51 @@ static int check_common_name(X509_NAME *subject, const char *name)
 	return ret;
 }
 
-static int check_signer_name(WOLFSSL_PKCS7 *pkcs7, const char *name)
+static int check_signer_name(X509 *crt, const char *name)
 {
 	if ((name == NULL) || (name[0] == '\0'))
 		return 0;
 
-	const unsigned char *cert;
-	X509 *crt;
-	int ret;
-
-	if ((pkcs7->pkcs7.verifyCert == NULL) ||
-			(pkcs7->pkcs7.verifyCertSz == 0)) {
-		ERROR("failed to access signer certificate for common name check");
-		return 1;
-	}
-
-	cert = pkcs7->pkcs7.verifyCert;
-	crt = d2i_X509(NULL, &cert, pkcs7->pkcs7.verifyCertSz);
-	if (crt == NULL) {
-		ERROR("failed to decode signer certificate for common name check");
-		return 1;
-	}
-
-	ret = check_common_name(X509_get_subject_name(crt), name);
-	X509_free(crt);
-
-	return ret;
+	return check_common_name(X509_get_subject_name(crt), name);
 }
+
+#ifndef CONFIG_CMS_IGNORE_CERTIFICATE_PURPOSE
+/*
+ * The OpenSSL compatibility layer of wolfSSL does not check the purpose
+ * of the signer certificate (X509_check_purpose() is a stub): check it
+ * here with the same rules as the OpenSSL backend. A missing KeyUsage
+ * does not restrict the certificate, a missing extendedKeyUsage only for
+ * emailProtection.
+ */
+static int check_cert_purpose(X509 *crt, int purpose)
+{
+	unsigned int flags = X509_get_extension_flags(crt);
+	unsigned int ku, xku;
+
+	if (purpose == CERT_PURPOSE_CODE_SIGN) {
+		ku = KU_DIGITAL_SIGNATURE;
+		xku = XKU_CODE_SIGN;
+	} else {
+		ku = KU_DIGITAL_SIGNATURE | KU_NON_REPUDIATION;
+		xku = XKU_SMIME;
+	}
+
+	if ((flags & EXFLAG_KUSAGE) && !(X509_get_key_usage(crt) & ku)) {
+		ERROR("the KeyUsage of the signer certificate does not allow signing");
+		return 1;
+	}
+
+	/* like the OpenSSL backend, codeSigning must be set explicitly */
+	if (((flags & EXFLAG_XKUSAGE) || purpose == CERT_PURPOSE_CODE_SIGN) &&
+			!(X509_get_extended_key_usage(crt) & xku)) {
+		ERROR("the extendedKeyUsage of the signer certificate does not allow %s",
+			purpose == CERT_PURPOSE_CODE_SIGN ? "codeSigning" : "emailProtection");
+		return 1;
+	}
+
+	return 0;
+}
+#endif
 
 static int wolfssl_pkcs7_dgst_init(struct swupdate_cfg *sw, const char *keyfile)
 {
@@ -180,11 +199,21 @@ static int wolfssl_pkcs7_dgst_init(struct swupdate_cfg *sw, const char *keyfile)
 		return -EBUSY;
 	}
 
+	/*
+	 * Fail instead of ignoring a revocation list: the certificates
+	 * it revokes would be accepted.
+	 */
+	if (strlen(sw->crlfname)) {
+		ERROR("crl-path is not supported by the wolfSSL PKCS#7 backend");
+		return -ENOTSUP;
+	}
+
 	dgst = calloc(1, sizeof(*dgst));
 	if (!dgst) {
 		ret = -ENOMEM;
 		goto dgst_init_error;
 	}
+	dgst->cert_purpose = sw->cert_purpose;
 
 	/*
 	 * Load certificate chain
@@ -249,6 +278,8 @@ static int wolfssl_pkcs7_verify_file(void *ctx, const char *sigfile,
 	unsigned char *content = NULL;
 	size_t sigbuf_len = 0;
 	size_t content_len = 0;
+	const unsigned char *cert;
+	X509 *signer = NULL;
 	int ret;
 
 	pkcs7 = (WOLFSSL_PKCS7 *)PKCS7_new();
@@ -310,7 +341,29 @@ static int wolfssl_pkcs7_verify_file(void *ctx, const char *sigfile,
 		goto out;
 	}
 
-	if (check_signer_name(pkcs7, signer_name)) {
+	/* the signer certificate is set by PKCS7_verify() */
+	if ((pkcs7->pkcs7.verifyCert == NULL) ||
+			(pkcs7->pkcs7.verifyCertSz == 0)) {
+		ERROR("failed to access signer certificate");
+		status = -EBADMSG;
+		goto out;
+	}
+	cert = pkcs7->pkcs7.verifyCert;
+	signer = d2i_X509(NULL, &cert, pkcs7->pkcs7.verifyCertSz);
+	if (signer == NULL) {
+		ERROR("failed to decode signer certificate");
+		status = -EBADMSG;
+		goto out;
+	}
+
+#ifndef CONFIG_CMS_IGNORE_CERTIFICATE_PURPOSE
+	if (check_cert_purpose(signer, dgst->cert_purpose)) {
+		status = -EBADMSG;
+		goto out;
+	}
+#endif
+
+	if (check_signer_name(signer, signer_name)) {
 		ERROR("failed to verify signer name");
 		status = -EFAULT;
 		goto out;
@@ -322,6 +375,7 @@ static int wolfssl_pkcs7_verify_file(void *ctx, const char *sigfile,
 	status = 0;
 out:
 
+	X509_free(signer);
 	if (pkcs7) {
 		PKCS7_free((PKCS7 *)pkcs7);
 	}

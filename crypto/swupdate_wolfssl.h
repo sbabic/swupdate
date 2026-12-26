@@ -37,4 +37,5 @@ struct wolfssl_digest {
 	X509_STORE *certs;	/* this is used if CMS is set */
 	EVP_MD_CTX *ctx;
 	EVP_CIPHER_CTX *ctxdec;
+	int cert_purpose;
 };
