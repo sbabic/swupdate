@@ -8,6 +8,7 @@
 #pragma once
 
 #include <errno.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include "util.h"
 
@@ -32,6 +33,11 @@ struct mbedtls_digest {
 	mbedtls_pk_context mbedtls_pk_context;
 #if defined(CONFIG_SIGALG_CMS) && MBEDTLS_VERSION_NUMBER >= 0x03040000
 	mbedtls_x509_crt trusted_certs;
+#if defined(MBEDTLS_X509_CRL_PARSE_C)
+	mbedtls_x509_crl crls;
+	bool has_crls;
+	bool crl_check_all;
+#endif
 #endif
 #if MBEDTLS_VERSION_NUMBER >= 0x04000000
 	psa_cipher_operation_t psa_cipher_operation;

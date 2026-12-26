@@ -46,6 +46,16 @@ static int check_cert_purpose(const mbedtls_x509_crt *crt, unsigned int purpose)
 
 	switch (purpose) {
 	case CERT_PURPOSE_CODE_SIGN:
+		/*
+		 * Like the OpenSSL backend, codeSigning must be set explicitly:
+		 * mbedtls_x509_crt_check_extended_key_usage() accepts a
+		 * certificate without extendedKeyUsage.
+		 */
+		if (!mbedtls_x509_crt_has_ext_type(crt,
+				MBEDTLS_X509_EXT_EXTENDED_KEY_USAGE)) {
+			ERROR("the signer certificate has no extendedKeyUsage codeSigning");
+			return MBEDTLS_ERR_X509_BAD_INPUT_DATA;
+		}
 		error = mbedtls_x509_crt_check_extended_key_usage(crt,
 				MBEDTLS_OID_CODE_SIGNING,
 				MBEDTLS_OID_SIZE(MBEDTLS_OID_CODE_SIGNING));
@@ -68,6 +78,61 @@ static int check_cert_purpose(const mbedtls_x509_crt *crt, unsigned int purpose)
 }
 #endif
 
+#if defined(MBEDTLS_X509_CRL_PARSE_C)
+static bool same_name(const mbedtls_x509_buf *a, const mbedtls_x509_buf *b)
+{
+	return a->len == b->len && memcmp(a->p, b->p, a->len) == 0;
+}
+
+/*
+ * mbedtls_x509_crt_verify() checks a certificate only against the CRLs of
+ * its issuer that are available, and accepts it if there is none. Like
+ * the OpenSSL backend, require the CRL of the issuer of the signer, and
+ * with crl-check-all of each certificate of the chain.
+ */
+static bool crl_missing(const struct mbedtls_digest *dgst,
+		const mbedtls_x509_crt *crt, int depth)
+{
+	const mbedtls_x509_crl *crl;
+
+	if (!dgst->has_crls || (depth > 0 && !dgst->crl_check_all))
+		return false;
+
+	/* the trust anchor is not checked */
+	if (same_name(&crt->issuer_raw, &crt->subject_raw))
+		return false;
+
+	for (crl = &dgst->crls; crl && crl->raw.p; crl = crl->next) {
+		if (same_name(&crl->issuer_raw, &crt->issuer_raw))
+			return false;
+	}
+
+	return true;
+}
+
+/*
+ * Every certificate of the trust store is a trust anchor for mbedTLS, and
+ * the CRLs are not checked for it: an intermediate CA in the trust store
+ * could not be revoked. Check the certificates of the chain here, too.
+ */
+static bool crl_revoked(const struct mbedtls_digest *dgst,
+		const mbedtls_x509_crt *crt, int depth)
+{
+	const mbedtls_x509_crl *crl;
+
+	if (!dgst->has_crls || (depth > 0 && !dgst->crl_check_all))
+		return false;
+
+	for (crl = &dgst->crls; crl && crl->raw.p; crl = crl->next) {
+		if (same_name(&crl->issuer_raw, &crt->issuer_raw) &&
+				mbedtls_x509_crt_is_revoked(crt, crl))
+			return true;
+	}
+
+	return false;
+}
+#endif
+
 static int certificate_verify_callback(void *ctx, mbedtls_x509_crt *crt,
 		int depth, uint32_t *flags)
 {
@@ -75,6 +140,17 @@ static int certificate_verify_callback(void *ctx, mbedtls_x509_crt *crt,
 	(void)crt;
 	(void)depth;
 	(void)flags;
+
+#if defined(MBEDTLS_X509_CRL_PARSE_C)
+	if (crl_missing((const struct mbedtls_digest *)ctx, crt, depth)) {
+		ERROR("no CRL for the issuer of the certificate at depth %d", depth);
+		*flags |= MBEDTLS_X509_BADCERT_OTHER;
+	}
+	if (crl_revoked((const struct mbedtls_digest *)ctx, crt, depth)) {
+		ERROR("the certificate at depth %d is revoked", depth);
+		*flags |= MBEDTLS_X509_BADCERT_REVOKED;
+	}
+#endif
 
 #if defined(CONFIG_CMS_IGNORE_EXPIRED_CERTIFICATE)
 	*flags &= ~(MBEDTLS_X509_BADCERT_EXPIRED | MBEDTLS_X509_BADCERT_FUTURE);
@@ -98,8 +174,14 @@ static int verify_signer_cert(const struct mbedtls_digest *dgst,
 		signer_name = NULL;
 
 	error = mbedtls_x509_crt_verify((mbedtls_x509_crt *)crt,
-			(mbedtls_x509_crt *)&dgst->trusted_certs, NULL, signer_name, &flags,
-			certificate_verify_callback, NULL);
+			(mbedtls_x509_crt *)&dgst->trusted_certs,
+#if defined(MBEDTLS_X509_CRL_PARSE_C)
+			dgst->has_crls ? (mbedtls_x509_crl *)&dgst->crls : NULL,
+#else
+			NULL,
+#endif
+			signer_name, &flags,
+			certificate_verify_callback, (void *)dgst);
 	if (error) {
 		mbedtls_x509_crt_verify_info(info, sizeof(info), "", flags);
 		ERROR("signer certificate verification failed: %s", info);
@@ -645,6 +727,17 @@ static int mbedtls_pkcs7_dgst_init(struct swupdate_cfg *sw, const char *keyfile)
 		return -EBUSY;
 	}
 
+#if !defined(MBEDTLS_X509_CRL_PARSE_C)
+	/*
+	 * Fail instead of ignoring a revocation list: the certificates
+	 * it revokes would be accepted.
+	 */
+	if (strlen(sw->crlfname)) {
+		ERROR("crl-path is not supported: mbedTLS is built without MBEDTLS_X509_CRL_PARSE_C");
+		return -ENOTSUP;
+	}
+#endif
+
 	dgst = calloc(1, sizeof(*dgst));
 	if (!dgst) {
 		return -ENOMEM;
@@ -667,6 +760,24 @@ static int mbedtls_pkcs7_dgst_init(struct swupdate_cfg *sw, const char *keyfile)
 		free(dgst);
 		return -EINVAL;
 	}
+
+#if defined(MBEDTLS_X509_CRL_PARSE_C)
+	mbedtls_x509_crl_init(&dgst->crls);
+	if (strlen(sw->crlfname)) {
+		error = mbedtls_x509_crl_parse_file(&dgst->crls, sw->crlfname);
+		if (error != 0) {
+			if (error < 0)
+				trace_mbedtls_error("mbedtls_x509_crl_parse_file", error);
+			ERROR("cannot load the CRL from %s", sw->crlfname);
+			mbedtls_x509_crl_free(&dgst->crls);
+			mbedtls_x509_crt_free(&dgst->trusted_certs);
+			free(dgst);
+			return -EINVAL;
+		}
+		dgst->has_crls = true;
+		dgst->crl_check_all = sw->crl_check_all;
+	}
+#endif
 
 	sw->dgst = dgst;
 	return 0;
