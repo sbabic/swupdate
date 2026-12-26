@@ -348,6 +348,51 @@ static void test_reject_closing_boundary_without_part(void **state)
 	}
 }
 
+/*
+ * The boundary and the part headers are parsed when they are complete.
+ * If they fill the receive buffer, mongoose stops reading and the upload
+ * cannot make progress: it must be rejected instead of waiting forever.
+ */
+static void test_reject_headers_filling_receive_buffer(void **state)
+{
+	static const char *const start[] = { "", "--XYZ\r\n" };
+	/* feed blocks like a socket read: the parser rescans the buffer each time */
+	static char filler[4096];
+	(void)state;
+	for (size_t i = 0; i < sizeof(filler); i += 64) {
+		memset(filler + i, 'a', 62);
+		memcpy(filler + i + 62, "\r\n", 2);
+	}
+	for (size_t i = 0; i < sizeof(start) / sizeof(start[0]); i++) {
+		struct mg_connection c = {0};
+		struct mg_http_multipart_stream *mp = calloc(1, sizeof(*mp));
+
+		assert_non_null(mp);
+		mp->boundary = mg_strdup(mg_str("XYZ"));
+		mp->len = mp->remaining = 100000000;
+		c.pfn_data = mp;
+		c.recv.align = 64;
+		begun = ended = 0;
+		feed(&c, start[i], strlen(start[i]));
+		while (c.recv.len < MG_MAX_RECV_SIZE) {
+			assert_false(c.is_draining);
+			feed(&c, filler, sizeof(filler));
+		}
+		assert_int_equal(begun, 0);
+		assert_true(c.is_draining);
+		assert_true(c.send.len >= strlen("HTTP/1.1 413 "));
+		assert_memory_equal(c.send.buf, "HTTP/1.1 413 ", strlen("HTTP/1.1 413 "));
+		/* the stream is kept for the finalization at close */
+		assert_ptr_equal(c.pfn_data, mp);
+		test_multipart_upload_handler(&c, MG_EV_CLOSE, NULL);
+		assert_int_equal(ended, 1);
+		assert_true(end_status < 0);
+		assert_null(c.pfn_data);
+		mg_iobuf_free(&c.recv);
+		mg_iobuf_free(&c.send);
+	}
+}
+
 /* A disconnect must report an aborted part, even if initialization failed. */
 static void test_disconnect_reports_error_and_frees_stream(void **state)
 {
@@ -380,6 +425,7 @@ int main(void)
 		cmocka_unit_test(test_reject_unsupported_content_type),
 		cmocka_unit_test(test_multipart_content_type_case_insensitive),
 		cmocka_unit_test(test_reject_closing_boundary_without_part),
+		cmocka_unit_test(test_reject_headers_filling_receive_buffer),
 		cmocka_unit_test(test_disconnect_reports_error_and_frees_stream),
 	};
 

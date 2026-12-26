@@ -333,6 +333,21 @@ static int mg_http_multipart_continue_wait_for_chunk(struct mg_connection *c) {
 	return 1;
 }
 
+/*
+ * Boundary and part headers are parsed when they are completely in the receive
+ * buffer. If it is full before that, no progress is possible: reject the upload.
+ */
+static void mg_http_multipart_reject_if_full(struct mg_connection *c) {
+	struct mg_http_multipart_stream *mp_stream = c->pfn_data;
+
+	if (c->recv.len < MG_MAX_RECV_SIZE || c->is_draining)
+		return;
+	mg_http_reply(c, 413, "", "%s", "Multipart headers too large\n");
+	/* mg_http_reply clears pfn_data; finalization needs it. */
+	c->pfn_data = mp_stream;
+	c->is_draining = 1;
+}
+
 static void mg_http_multipart_continue_inner(struct mg_connection *c) {
 	struct mg_http_multipart_stream *mp_stream = c->pfn_data;
 
@@ -348,12 +363,14 @@ static void mg_http_multipart_continue_inner(struct mg_connection *c) {
 			}
 			case MPS_WAITING_FOR_BOUNDARY: {
 				if (mg_http_multipart_wait_for_boundary(c) == 0) {
+					mg_http_multipart_reject_if_full(c);
 					return;
 				}
 				break;
 			}
 			case MPS_GOT_BOUNDARY: {
 				if (mg_http_multipart_process_boundary(c) == 0) {
+					mg_http_multipart_reject_if_full(c);
 					return;
 				}
 				break;
