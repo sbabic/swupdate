@@ -622,9 +622,13 @@ static int openssl_cms_verify_file(void  *ctx, const char *sigfile,
 		goto out;
 	}
 
-	/* Then try to verify signature */
+	/*
+	 * Then try to verify signature. CRLs in the message are not used: they
+	 * are preferred to those from --crl-path, so an old one would bring
+	 * back a signer that is revoked since.
+	 */
 	if (!CMS_verify(cms, NULL, dgst->certs, content_bio,
-			NULL, CMS_BINARY | VERIFY_CMS_FLAGS)) {
+			NULL, CMS_BINARY | CMS_NOCRL | VERIFY_CMS_FLAGS)) {
 		ERR_print_errors_fp(stderr);
 		ERROR("Signature verification failed");
 		status = -EBADMSG;

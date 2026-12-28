@@ -25,6 +25,12 @@
 #include <string.h>
 #include <cmocka.h>
 
+#if defined(CONFIG_SIGALG_CMS) && defined(CONFIG_SSL_IMPL_OPENSSL)
+#include <openssl/bio.h>
+#include <openssl/cms.h>
+#include <openssl/pem.h>
+#endif
+
 #include "swupdate_crypto.h"
 #include "swupdate.h"
 
@@ -129,6 +135,48 @@ static void test_verify_cms_with_nonrevoked_crl(void **state)
 	error = swupdate_verify_file(config.dgst, DATADIR "signature.cms",
 		DATADIR "to-be-signed", NULL);
 	assert_int_equal(error, 0);
+}
+
+/* signature.cms with the CRL in crlfile added: the CRLs are not signed */
+static void add_crl_to_message(const char *crlfile, const char *out)
+{
+	BIO *in = BIO_new_file(DATADIR "signature.cms", "rb");
+	BIO *crlbio = BIO_new_file(crlfile, "rb");
+	BIO *outbio = BIO_new_file(out, "wb");
+	CMS_ContentInfo *cms = d2i_CMS_bio(in, NULL);
+	X509_CRL *crl = PEM_read_bio_X509_CRL(crlbio, NULL, NULL, NULL);
+
+	assert_non_null(cms);
+	assert_non_null(crl);
+	assert_int_equal(CMS_add1_crl(cms, crl), 1);
+	assert_int_equal(i2d_CMS_bio(outbio, cms), 1);
+
+	X509_CRL_free(crl);
+	CMS_ContentInfo_free(cms);
+	BIO_free(outbio);
+	BIO_free(crlbio);
+	BIO_free(in);
+}
+
+static void test_verify_cms_revoked_signer_old_crl_in_message(void **state)
+{
+	int error;
+	struct swupdate_cfg config;
+
+	(void)state;
+
+	add_crl_to_message(DATADIR "cms-ca.crl.empty.pem",
+			   DATADIR "signature-crl.cms");
+
+	memset(&config, 0, sizeof(config));
+	strlcpy(config.crlfname, DATADIR "cms-ca.crl.pem", sizeof(config.crlfname));
+	select_cms_provider(&config);
+	error = swupdate_dgst_init(&config, DATADIR "cms-ca.cert.pem");
+	assert_int_equal(error, 0);
+
+	error = swupdate_verify_file(config.dgst, DATADIR "signature-crl.cms",
+		DATADIR "to-be-signed", NULL);
+	assert_int_not_equal(error, 0);
 }
 
 #if !defined(CONFIG_CMS_IGNORE_ADDITIONAL_CERTS)
@@ -386,6 +434,7 @@ int main(void)
 		cmocka_unit_test(test_verify_cms_with_revoked_signer_crl),
 		cmocka_unit_test(test_verify_cms_with_revoked_signer_der_crl),
 		cmocka_unit_test(test_verify_cms_with_nonrevoked_crl),
+		cmocka_unit_test(test_verify_cms_revoked_signer_old_crl_in_message),
 #if !defined(CONFIG_CMS_IGNORE_ADDITIONAL_CERTS)
 		cmocka_unit_test(test_verify_cms_with_revoked_intermediate_crl_default),
 #endif
