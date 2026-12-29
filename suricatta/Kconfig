@@ -121,6 +121,18 @@ config SURICATTA_THINGSBOARD
 	  Support for the OTA updates of ThingsBoard
 	  (https://thingsboard.io) through its HTTP device API.
 
+config SURICATTA_BITSTORT
+	bool "Bitstort support"
+	depends on HAVE_LIBWEBSOCKETS
+	help
+	  Support for a Bitstort server with its native protocol.
+	  The device keeps a WebSocket open to the server: the server
+	  sends an update or cancels it at once, in place of being
+	  polled. The SWU is downloaded with libcurl.
+
+comment "Bitstort support needs libwebsockets"
+	depends on !HAVE_LIBWEBSOCKETS
+
 endmenu
 
 comment "Suricatta Lua module support needs Lua"

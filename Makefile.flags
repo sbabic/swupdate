@@ -325,6 +325,11 @@ ifneq ($(CONFIG_LWS),)
 LDLIBS += websockets
 endif
 
+# suricatta backend for Bitstort
+ifneq ($(CONFIG_SURICATTA_BITSTORT),)
+LDLIBS += websockets
+endif
+
 # Delta Update
 ifneq ($(CONFIG_DELTA),)
 LDLIBS += zck

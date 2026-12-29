@@ -189,6 +189,27 @@ static int suricatta_settings(void *elem, void  __attribute__ ((__unused__)) *da
 	return 0;
 }
 
+/*
+ * Wake up the suricatta main loop to check for a pending action at once.
+ * It is called by a backend from another thread when the server pushed
+ * something, in place of waiting for the next poll.
+ *
+ * Unlike the "trigger" IPC command, which somebody on the device asks
+ * for, it does nothing while suricatta is disabled: the server must not
+ * start an update that the device blocked. The action stays pending in
+ * the backend and is taken when suricatta is enabled again.
+ */
+void suricatta_wakeup(void)
+{
+	if (!enable) {
+		TRACE("suricatta is disabled, the server's request waits");
+		return;
+	}
+	trigger = true;
+	if (sem_post(&suricatta_enable_sema))
+		ERROR("sem_post wakeup failed");
+}
+
 int suricatta_wait(int seconds)
 {
 	struct timespec tp;

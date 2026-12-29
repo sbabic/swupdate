@@ -705,6 +705,91 @@ ThingsBoard and assigned by URL.
 The access token is part of the URLs of the HTTP device API: at the TRACE log
 level, the URLs and then the token are in the log.
 
+Support for Bitstort
+--------------------
+
+Bitstort is an update server that speaks hawkBit's DDI API, so the
+``hawkbit`` server works with it, and a protocol of its own. The
+``bitstort`` server implements this second protocol. It is enabled with
+``CONFIG_SURICATTA_BITSTORT`` and needs libwebsockets.
+
+The device keeps a WebSocket open to the server (sub-protocol
+``bitstort.v1``). The server sends an update or cancels it at once, nothing
+is polled, and the server knows at once if a device is connected. The SWU is
+downloaded with libcurl from an address given by the server, and the ZCK
+files of a delta update are passed to the delta handler as with hawkBit.
+
+When the connection is lost, SWUpdate connects again after 1 second, doubling
+the wait up to 5 minutes.
+
+While suricatta is disabled (``-d`` on the command line, ``enable = false``
+in the configuration, or the ``enable`` IPC command), the connection stays
+open, but an update sent by the server is not started: it waits until
+suricatta is enabled again.
+
+An IPv6 address in the URL is written in brackets, as in
+``http://[fd00::1]:8080``. With ``https``, libwebsockets cannot check the
+certificate of a server given by an IPv6 address, and SWUpdate refuses to
+start: use a host name.
+
+The options are those of the hawkBit server, as far as they apply:
+
++-------------------------+----------+--------------------------------------------+
+|  Command line parameter | Type     | Description                                |
++=========================+==========+============================================+
+| -t <tenant>             | string   | Tenant on the server (mandatory)           |
++-------------------------+----------+--------------------------------------------+
+| -u <url>                | string   | Address of the server, http:// or https:// |
+|                         |          | (mandatory)                                |
++-------------------------+----------+--------------------------------------------+
+| -i <id>                 | string   | Device ID (mandatory)                      |
++-------------------------+----------+--------------------------------------------+
+| -k <token>              | string   | Target token of the device                 |
++-------------------------+----------+--------------------------------------------+
+| -g <token>              | string   | Gateway token of the tenant                |
++-------------------------+----------+--------------------------------------------+
+| -c <state>              | integer  | Update state to report, as for hawkBit:    |
+|                         |          | 1 = installed, the restart is to come,     |
+|                         |          | 2 = the new software runs, 3 = it failed   |
++-------------------------+----------+--------------------------------------------+
+| -x                      | -        | Do not check the server's certificate      |
++-------------------------+----------+--------------------------------------------+
+| --identify <name>       | string   | An attribute sent to the server            |
+| <value>                 |          |                                            |
++-------------------------+----------+--------------------------------------------+
+
+In the configuration file the settings are read from the ``suricatta``
+section and then from a ``bitstort`` section: ``tenant``, ``id``, ``url``,
+``targettoken``, ``gatewaytoken``, and the settings of the channel
+(``cafile``, ``sslkey``, ``sslcert``, ...). A device with ``sslkey`` and
+``sslcert`` and without a token authenticates with its certificate.
+``slot-variable`` and ``bootcount-variable`` name variables of the
+bootloader's environment: their values are reported to the server as the
+running slot and the boot counter. The attributes are read from the
+``identify`` section.
+
+After an update SWUpdate reports that the SWU is installed and the
+deployment stays open on the server. After the restart the update state
+(from the bootloader's environment, or ``-c``) tells the result: with
+``testing`` the deployment is reported as successful, with ``failed`` as
+failed, and the state is set back to ``ok`` when the server has acknowledged
+it. The deployment is the one whose number SWUpdate stored in its variables
+before it installed; without a namespace for them (``namespace-vars``) it is
+the one that the server names as open. The result is reported once: a
+deployment that the server makes later is installed, even if the state was
+never set back. A cancel that the server sends for a deployment whose result
+is on the way is answered with that result.
+
+When an installation fails, or the server cancels it, the installer leaves
+the update state at ``failed``. SWUpdate keeps it, and the stored number,
+until the server has acknowledged the result, and then sets the state back
+to ``ok``: after a restart in the meantime, the result is reported again for
+the same deployment, and never for a deployment that the server makes later.
+
+Limits: an update is cancelled only while it is downloaded, not once it is
+installed; a cached SWU (``-2`` of hawkBit), a proxy and the IPC commands of
+the hawkBit server (activation, configuration) are not supported.
+
 Support for Suricatta Modules in Lua
 ------------------------------------
 
