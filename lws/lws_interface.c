@@ -330,6 +330,7 @@ static int callback_swupdate(struct lws *wsi, enum lws_callback_reasons reason,
 			lws_hdr_copy(wsi, uri, sizeof(uri), WSI_TOKEN_GET_URI);
 
 		/* Initialise per-session HTTP state (pss is zero-filled by lws) */
+		pss->route  = ROUTE_NONE;
 		pss->ipc_fd = -1;
 		pss->slot   = -1;
 
@@ -477,6 +478,13 @@ done_http:
 	 * Connection closed (HTTP or mid-upload)
 	 * -------------------------------------------------------------- */
 	case LWS_CALLBACK_CLOSED_HTTP:
+		/*
+		 * pss is NULL if the client closed the connection before a
+		 * request was read, and it is not initialized for a request
+		 * that is not an upload: ipc_fd may be 0 then.
+		 */
+		if (!pss || pss->route != ROUTE_UPLOAD)
+			break;
 		if (pss->ipc_fd >= 0) {
 			close(pss->ipc_fd);
 			pss->ipc_fd = -1;
