@@ -44,6 +44,7 @@
 #endif
 #include <util.h>
 #include <network_ipc.h>
+#include <progress_ipc.h>
 #include <swupdate_status.h>
 #include <swupdate_dict.h>
 #include <swupdate_settings.h>
@@ -65,7 +66,8 @@
 
 #define MAX_WS_MSG_SIZE		(256 * 1024)	/* a message from the server */
 #define MAX_TX_QUEUE		64		/* messages waiting to be sent */
-#define MAX_LOG_SIZE		(48 * 1024)	/* log of a failed update */
+#define MAX_LOG_SIZE		(48 * 1024)	/* log of an installation */
+#define PROGRESS_POINTS		5		/* progress is told in such steps */
 #define LOG_CHUNK_SIZE		(8 * 1024)	/* escaped, it stays below 64 KiB */
 #define DEFAULT_HEARTBEAT	60
 #define RECONNECT_MIN		1
@@ -95,6 +97,7 @@ struct artifact {
 struct deployment {
 	int id;
 	bool soft;
+	bool log;		/* the server wants the log of a good installation, too */
 	char *name;
 	char *version;
 	struct artifact *artifacts;
@@ -153,6 +156,19 @@ static struct {
 	long long dwl_size;
 	long long dwl_done;
 	int dwl_percent;
+
+	/*
+	 * How far the deployment in work is, for the server to show it:
+	 * the download by the suricatta thread, the installation by the
+	 * progress thread, under lock. "sent" is what the server knows.
+	 */
+	struct progress {
+		int dwl;		/* percent of the SWU */
+		int inst;		/* percent of all steps */
+		unsigned int step;
+		unsigned int steps;
+		char image[256];	/* what the step installs */
+	} prog, prog_sent;
 
 	/* Messages to send: txlock */
 	pthread_mutex_t txlock;
@@ -617,6 +633,38 @@ static void send_end(int id, const char *state, bool reset, const char *message)
 	send_status(id, state, -1, message);
 }
 
+/*
+ * Tells the server how far the deployment is, if that changed enough
+ * since it was last told: a new step, five points more, or the end of
+ * the download or of the installation. Call with the lock held.
+ */
+static void send_progress_locked(void)
+{
+	struct progress *now = &srv.prog, *sent = &srv.prog_sent;
+	json_object *json;
+
+	if (!srv.current_id)
+		return;
+	if (now->step == sent->step && now->steps == sent->steps &&
+	    now->dwl < sent->dwl + PROGRESS_POINTS && now->inst < sent->inst + PROGRESS_POINTS &&
+	    !(now->dwl == 100 && sent->dwl != 100) && !(now->inst == 100 && sent->inst != 100))
+		return;
+	*sent = *now;
+
+	json = json_object_new_object();
+	json_object_object_add(json, "type", json_object_new_string("progress"));
+	json_object_object_add(json, "deployment", json_object_new_int(srv.current_id));
+	json_object_object_add(json, "download", json_object_new_int(now->dwl));
+	json_object_object_add(json, "install", json_object_new_int(now->inst));
+	if (now->steps) {
+		json_object_object_add(json, "step", json_object_new_int(now->step));
+		json_object_object_add(json, "steps", json_object_new_int(now->steps));
+		if (now->image[0])
+			json_object_object_add(json, "image", json_object_new_string(now->image));
+	}
+	send_json(json);
+}
+
 static void send_log(int id, const char *log)
 {
 	size_t len = strlen(log);
@@ -850,6 +898,8 @@ static struct deployment *parse_deploy(json_object *json)
 	if (json_object_object_get_ex(json, "kind", &obj) &&
 	    json_object_is_type(obj, json_type_string))
 		dep->soft = !strcmp(json_object_get_string(obj), "soft");
+	if (json_object_object_get_ex(json, "log", &obj))
+		dep->log = json_object_get_boolean(obj);
 	if (json_object_object_get_ex(json, "release", &release) &&
 	    json_object_is_type(release, json_type_object)) {
 		if (json_object_object_get_ex(release, "name", &obj) &&
@@ -1368,7 +1418,7 @@ static int server_update_status_callback(ipc_message *msg)
 	const char *desc = msg->data.status.desc;
 	size_t len = strlen(desc);
 
-	/* Collect what the installer says, for the log of a failure */
+	/* Collect what the installer says, for the log the server gets */
 	if (!len || !install_log || install_log_len + len + 2 > MAX_LOG_SIZE)
 		return 0;
 	memcpy(install_log + install_log_len, desc, len);
@@ -1377,6 +1427,46 @@ static int server_update_status_callback(ipc_message *msg)
 	install_log[install_log_len] = '\0';
 
 	return 0;
+}
+
+/*
+ * Thread that listens to SWUpdate's progress interface, as the progress
+ * tools do, for the steps of the installation. The SWU is installed
+ * while it is downloaded, so both go on at the same time.
+ */
+static void *progress_thread(void __attribute__ ((__unused__)) *data)
+{
+	struct progress_msg msg;
+	int fd = -1;
+
+	while (1) {
+		if (fd < 0)
+			fd = progress_ipc_connect(true);
+		if (fd < 0) {
+			sleep(1);
+			continue;
+		}
+		if (progress_ipc_receive(&fd, &msg) <= 0)
+			continue;
+
+		pthread_mutex_lock(&srv.lock);
+		if (srv.current_id && msg.nsteps > 0) {
+			struct progress *p = &srv.prog;
+			unsigned int step = min(msg.cur_step, msg.nsteps);
+			unsigned int percent = min(msg.cur_percent, 100u);
+
+			p->steps = msg.nsteps;
+			p->step = step;
+			p->inst = (int)(((step ? step - 1 : 0) * 100 + percent) / msg.nsteps);
+			if (msg.status == SUCCESS)
+				p->inst = 100;
+			strlcpy(p->image, msg.cur_image, sizeof(p->image));
+			send_progress_locked();
+		}
+		pthread_mutex_unlock(&srv.lock);
+	}
+
+	return NULL;
 }
 
 /* Called by the channel for each piece of the SWU */
@@ -1405,6 +1495,10 @@ static size_t server_check_during_dwl(char  __attribute__ ((__unused__)) *stream
 			srv.dwl_percent = percent - percent % 10;
 			send_status(id, "downloading", srv.dwl_percent, NULL);
 		}
+		pthread_mutex_lock(&srv.lock);
+		srv.prog.dwl = percent;
+		send_progress_locked();
+		pthread_mutex_unlock(&srv.lock);
 	}
 	return size * nmemb;
 }
@@ -1455,6 +1549,9 @@ static server_op_res_t server_install_update(void)
 		srv.current_id = dep->id;
 		srv.phase = PHASE_DOWNLOADING;
 		srv.cancel = false;
+		memset(&srv.prog, 0, sizeof(srv.prog));
+		memset(&srv.prog_sent, 0, sizeof(srv.prog_sent));
+		srv.prog_sent.dwl = srv.prog_sent.inst = -PROGRESS_POINTS;
 	}
 	pthread_mutex_unlock(&srv.lock);
 	if (!dep)
@@ -1534,7 +1631,7 @@ static server_op_res_t server_install_update(void)
 	}
 #endif
 
-	send_status(dep->id, "installing", 100, NULL);
+	send_status(dep->id, "installing", -1, NULL);
 	switch (ipc_wait_for_complete(server_update_status_callback)) {
 	case FAILURE:
 		failure = "Installation failed";
@@ -1562,6 +1659,9 @@ end:
 		/* A cancel that came when the download was through */
 		if (toolate)
 			send_status(dep->id, "rejected", -1, NULL);
+		/* What the installer said, if the server asked for it */
+		if (dep->log && install_log && install_log_len)
+			send_log(dep->id, install_log);
 		send_status(dep->id, "installed", -1, "Installed, waiting for the restart");
 	} else if (cancelled) {
 		INFO("Deployment %d cancelled by the server", dep->id);
@@ -1853,6 +1953,7 @@ static server_op_res_t server_start(const char *fname, int argc, char *argv[])
 
 	srand(time(NULL) ^ getpid());
 	start_thread(ws_thread, NULL);
+	start_thread(progress_thread, NULL);
 
 	return SERVER_OK;
 }

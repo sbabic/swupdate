@@ -823,6 +823,15 @@ connection the server is told, and when it has answered, ``<file>.new``
 replaces ``<file>``. The key is as safe as the file; a key in a TPM or
 another secure element is not supported.
 
+While an update runs SWUpdate tells the server how far it is: the share of
+the download and of the installation in percent, the number of the step and
+the image that is installed. The values are those of SWUpdate's progress
+interface, as the progress tools get them, and they are sent for each new
+step and for every five points. If the installation fails, the log of the
+installer is sent with the result, up to 48 KiB of it. The log of an
+installation that went well is sent only when the server asks for it with
+the deployment, for somebody who follows the update of one device.
+
 After an update SWUpdate reports that the SWU is installed and the
 deployment stays open on the server. After the restart the update state
 (from the bootloader's environment, or ``-c``) tells the result: with
