@@ -748,6 +748,9 @@ The options are those of the hawkBit server, as far as they apply:
 +-------------------------+----------+--------------------------------------------+
 | -g <token>              | string   | Gateway token of the tenant                |
 +-------------------------+----------+--------------------------------------------+
+| -K <file>               | string   | File with the device's key, to enrol       |
+|                         |          | without a token; created if missing        |
++-------------------------+----------+--------------------------------------------+
 | -c <state>              | integer  | Update state to report, as for hawkBit:    |
 |                         |          | 1 = installed, the restart is to come,     |
 |                         |          | 2 = the new software runs, 3 = it failed   |
@@ -760,13 +763,26 @@ The options are those of the hawkBit server, as far as they apply:
 
 In the configuration file the settings are read from the ``suricatta``
 section and then from a ``bitstort`` section: ``tenant``, ``id``, ``url``,
-``targettoken``, ``gatewaytoken``, and the settings of the channel
+``targettoken``, ``gatewaytoken``, ``keyfile``, and the settings of the channel
 (``cafile``, ``sslkey``, ``sslcert``, ...). A device with ``sslkey`` and
 ``sslcert`` and without a token authenticates with its certificate.
 ``slot-variable`` and ``bootcount-variable`` name variables of the
 bootloader's environment: their values are reported to the server as the
 running slot and the boot counter. The attributes are read from the
 ``identify`` section.
+
+With ``-K`` (``CONFIG_SURICATTA_BITSTORT_KEY``, it needs OpenSSL) the device
+enrols with a key of its own and no token has to be put on it. The file
+holds an ECDSA P-256 private key in PEM; if it is missing, the key is
+created at the first start, readable by the owner only. The server gets the
+public key and a signature over a value it chose. A key the server does not
+know waits there until somebody accepts it, and the device tries again by
+itself; the fingerprint to compare is logged at start (SHA-256 of the public
+key in DER, as ``openssl pkey -pubout -outform DER | sha256sum`` prints it).
+To change the key, store the new private key as ``<file>.new``: at the next
+connection the server is told, and when it has answered, ``<file>.new``
+replaces ``<file>``. The key is as safe as the file; a key in a TPM or
+another secure element is not supported.
 
 After an update SWUpdate reports that the SWU is installed and the
 deployment stays open on the server. After the restart the update state

@@ -130,6 +130,17 @@ config SURICATTA_BITSTORT
 	  sends an update or cancels it at once, in place of being
 	  polled. The SWU is downloaded with libcurl.
 
+config SURICATTA_BITSTORT_KEY
+	bool "Enrolment with a device key"
+	depends on SURICATTA_BITSTORT
+	depends on SSL_IMPL_OPENSSL
+	default y
+	help
+	  The device creates an ECDSA P-256 key at its first start and
+	  enrols at the server with it: no token has to be put on each
+	  device. Somebody accepts the key at the server, or makes it
+	  known there beforehand.
+
 comment "Bitstort support needs libwebsockets"
 	depends on !HAVE_LIBWEBSOCKETS
 

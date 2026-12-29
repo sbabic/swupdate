@@ -35,6 +35,13 @@
 #include <sys/queue.h>
 #include <json-c/json.h>
 #include <libwebsockets.h>
+#ifdef CONFIG_SURICATTA_BITSTORT_KEY
+#include <fcntl.h>
+#include <openssl/evp.h>
+#include <openssl/ec.h>
+#include <openssl/pem.h>
+#include <openssl/x509.h>
+#endif
 #include <util.h>
 #include <network_ipc.h>
 #include <swupdate_status.h>
@@ -64,6 +71,10 @@
 #define RECONNECT_MIN		1
 #define RECONNECT_MAX		300
 #define WS_CLOSE_REVOKED	4001
+#define WS_CLOSE_KEY_PENDING	4003	/* the key waits to be accepted */
+#define WS_CLOSE_KEY_REJECTED	4004
+#define ENROL_PROOF		"bitstort-enrol-v1"
+#define REKEY_PROOF		"bitstort-rekey-v1"
 
 /* What the suricatta thread does with the current deployment */
 typedef enum {
@@ -90,6 +101,13 @@ struct deployment {
 	int count;
 };
 
+/* A key of the device, to enrol at the server in place of a token */
+struct devkey {
+	void *pkey;		/* EVP_PKEY */
+	char *pub;		/* public key, DER in base64 */
+	char fingerprint[65];	/* SHA-256 of the public key, hex */
+};
+
 struct txmsg {
 	STAILQ_ENTRY(txmsg) next;
 	enum lws_write_protocol type;
@@ -105,6 +123,8 @@ static struct {
 	char *device_id;
 	char *targettoken;
 	char *gatewaytoken;
+	char *keyfile;
+	char *newkeyfile;		/* keyfile.new: a key to change to */
 	char *slotvar;
 	char *bootcountvar;
 	struct dict identify;
@@ -151,6 +171,11 @@ static struct {
 	char *rxbuf;
 	size_t rxlen;
 	bool rxdrop;
+	struct devkey key;		/* the device's key */
+	struct devkey newkey;		/* read from newkeyfile */
+	bool use_newkey;		/* the next connection is tried with newkey */
+	struct devkey *conn_key;	/* key of this connection */
+	char *nonce;			/* value of the server signed on this connection */
 #if LWS_LIBRARY_VERSION_NUMBER >= 4001000
 	lws_sorted_usec_list_t sul_wakeup;
 #endif
@@ -185,6 +210,7 @@ static struct option long_options[] = {
     {"retrywait", required_argument, NULL, 'w'},
     {"targettoken", required_argument, NULL, 'k'},
     {"gatewaytoken", required_argument, NULL, 'g'},
+    {"keyfile", required_argument, NULL, 'K'},
     {"interface", required_argument, NULL, 'f'},
     {"identify", required_argument, NULL, '3'},
     {"server", required_argument, NULL, 'S'},
@@ -217,8 +243,12 @@ static void free_deployment(struct deployment *dep)
  * Sending. A message is queued and the websocket thread is told to
  * send it. Without connection a message is dropped: what must not be
  * lost (the end of a deployment) is sent again after the next welcome.
+ *
+ * The queue is open from the server's welcome on. What is sent before
+ * (hello, the proof for the device's key) is queued by the websocket
+ * thread with force, so that nothing of the other thread gets between.
  */
-static void ws_queue(enum lws_write_protocol type, const char *text, size_t len)
+static void ws_queue(enum lws_write_protocol type, const char *text, size_t len, bool force)
 {
 	struct txmsg *msg;
 	bool queued = false;
@@ -234,7 +264,7 @@ static void ws_queue(enum lws_write_protocol type, const char *text, size_t len)
 		memcpy(msg->buf + LWS_PRE, text, len);
 
 	pthread_mutex_lock(&srv.txlock);
-	if (srv.txopen && srv.txcount < MAX_TX_QUEUE) {
+	if ((srv.txopen || force) && srv.txcount < MAX_TX_QUEUE) {
 		STAILQ_INSERT_TAIL(&srv.txqueue, msg, next);
 		srv.txcount++;
 		queued = true;
@@ -265,16 +295,290 @@ static void ws_reset_queue(bool open)
 }
 
 /* Takes over the JSON object */
-static void send_json(json_object *json)
+static void send_json_force(json_object *json, bool force)
 {
 	const char *text = json_object_to_json_string_ext(json, JSON_C_TO_STRING_PLAIN);
 
 	if (text) {
 		TRACE("To server: %s", text);
-		ws_queue(LWS_WRITE_TEXT, text, strlen(text));
+		ws_queue(LWS_WRITE_TEXT, text, strlen(text), force);
 	}
 	json_object_put(json);
 }
+
+static void send_json(json_object *json)
+{
+	send_json_force(json, false);
+}
+
+#ifdef CONFIG_SURICATTA_BITSTORT_KEY
+/*
+ * The device's key: ECDSA P-256, the private key in a PEM file. The
+ * server gets the public key and a signature over a value it chose.
+ */
+static void key_free(struct devkey *key)
+{
+	EVP_PKEY_free(key->pkey);
+	free(key->pub);
+	memset(key, 0, sizeof(*key));
+}
+
+static char *base64(const unsigned char *in, int len)
+{
+	char *out = malloc(4 * ((len + 2) / 3) + 1);
+
+	if (out)
+		EVP_EncodeBlock((unsigned char *)out, in, len);
+	return out;
+}
+
+/* Takes over pkey, also when it fails */
+static int key_set(struct devkey *key, EVP_PKEY *pkey)
+{
+	unsigned char *der = NULL, md[EVP_MAX_MD_SIZE];
+	unsigned int mdlen = 0;
+	int len;
+
+	key_free(key);
+	if (EVP_PKEY_base_id(pkey) != EVP_PKEY_EC || EVP_PKEY_bits(pkey) != 256) {
+		ERROR("The device key must be an ECDSA P-256 key");
+		goto err;
+	}
+	len = i2d_PUBKEY(pkey, &der);
+	if (len <= 0 || !EVP_Digest(der, len, md, &mdlen, EVP_sha256(), NULL) ||
+	    mdlen != 32)
+		goto err;
+	for (unsigned int i = 0; i < mdlen; i++)
+		snprintf(key->fingerprint + 2 * i, 3, "%02x", md[i]);
+	key->pub = base64(der, len);
+	OPENSSL_free(der);
+	der = NULL;
+	if (!key->pub)
+		goto err;
+	key->pkey = pkey;
+	return 0;
+err:
+	OPENSSL_free(der);
+	EVP_PKEY_free(pkey);
+	return -EINVAL;
+}
+
+/* -ENOENT if there is no such file */
+static int key_load(const char *path, struct devkey *key)
+{
+	FILE *fp = fopen(path, "r");
+	EVP_PKEY *pkey;
+
+	if (!fp)
+		return errno == ENOENT ? -ENOENT : -EIO;
+	pkey = PEM_read_PrivateKey(fp, NULL, NULL, NULL);
+	fclose(fp);
+	if (!pkey) {
+		ERROR("%s does not hold a private key in PEM", path);
+		return -EINVAL;
+	}
+	return key_set(key, pkey);
+}
+
+/* Creates a key and stores it, readable by the owner only */
+static int key_create(const char *path, struct devkey *key)
+{
+	EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_EC, NULL);
+	EVP_PKEY *pkey = NULL;
+	char *tmp = NULL;
+	FILE *fp = NULL;
+	int fd, ret = -EIO;
+
+	if (!ctx || EVP_PKEY_keygen_init(ctx) <= 0 ||
+	    EVP_PKEY_CTX_set_ec_paramgen_curve_nid(ctx, NID_X9_62_prime256v1) <= 0 ||
+	    EVP_PKEY_keygen(ctx, &pkey) <= 0) {
+		ERROR("A device key cannot be created");
+		goto out;
+	}
+	if (asprintf(&tmp, "%s.tmp", path) == ENOMEM_ASPRINTF) {
+		tmp = NULL;
+		goto out;
+	}
+	unlink(tmp);
+	fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+	if (fd < 0 || !(fp = fdopen(fd, "w"))) {
+		ERROR("%s cannot be written: %s", tmp, strerror(errno));
+		if (fd >= 0)
+			close(fd);
+		goto out;
+	}
+	if (!PEM_write_PrivateKey(fp, pkey, NULL, NULL, 0, NULL, NULL) ||
+	    fflush(fp) || fsync(fd)) {
+		ERROR("%s cannot be written", tmp);
+		goto out;
+	}
+	fclose(fp);
+	fp = NULL;
+	if (rename(tmp, path)) {
+		ERROR("%s cannot be written: %s", path, strerror(errno));
+		goto out;
+	}
+	ret = key_set(key, pkey);
+	pkey = NULL;
+out:
+	if (fp) {
+		fclose(fp);
+		unlink(tmp);
+	}
+	free(tmp);
+	EVP_PKEY_free(pkey);
+	EVP_PKEY_CTX_free(ctx);
+	return ret;
+}
+
+/*
+ * Signature of the key over "<what>\n<tenant>\n<device id>\n<nonce>",
+ * DER in base64. The caller frees it.
+ */
+static char *key_sign(struct devkey *key, const char *what, const char *nonce)
+{
+	EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+	unsigned char *sig = NULL;
+	char *text = NULL, *out = NULL;
+	size_t siglen = 0;
+
+	if (!ctx || asprintf(&text, "%s\n%s\n%s\n%s", what, srv.tenant,
+			     srv.device_id, nonce) == ENOMEM_ASPRINTF) {
+		text = NULL;
+		goto out;
+	}
+	if (EVP_DigestSignInit(ctx, NULL, EVP_sha256(), NULL, key->pkey) <= 0 ||
+	    EVP_DigestSign(ctx, NULL, &siglen, (unsigned char *)text, strlen(text)) <= 0)
+		goto out;
+	sig = malloc(siglen);
+	if (!sig || EVP_DigestSign(ctx, sig, &siglen, (unsigned char *)text,
+				   strlen(text)) <= 0)
+		goto out;
+	out = base64(sig, siglen);
+out:
+	if (!out)
+		ERROR("Signing with the device key failed");
+	free(sig);
+	free(text);
+	EVP_MD_CTX_free(ctx);
+	return out;
+}
+
+/* Which key the next connection uses; a key to change to is read */
+static void key_select(void)
+{
+	if (!srv.newkey.pkey && key_load(srv.newkeyfile, &srv.newkey) == 0)
+		INFO("New device key found in %s, fingerprint %s",
+		     srv.newkeyfile, srv.newkey.fingerprint);
+	if (!srv.newkey.pkey)
+		srv.use_newkey = false;
+	srv.conn_key = srv.use_newkey ? &srv.newkey : &srv.key;
+}
+
+/* The server knows the new key: it is the device's key from now on */
+static void key_promote(void)
+{
+	if (!srv.newkey.pkey)
+		return;
+	if (rename(srv.newkeyfile, srv.keyfile)) {
+		ERROR("%s cannot replace %s: %s", srv.newkeyfile, srv.keyfile,
+		      strerror(errno));
+		return;
+	}
+	key_free(&srv.key);
+	srv.key = srv.newkey;
+	memset(&srv.newkey, 0, sizeof(srv.newkey));
+	srv.use_newkey = false;
+	srv.conn_key = &srv.key;
+	INFO("The device key is changed, fingerprint %s", srv.key.fingerprint);
+}
+
+static void handle_challenge(json_object *json)
+{
+	json_object *obj, *proof;
+	char *signature;
+
+	if (!srv.conn_key || srv.welcomed ||
+	    !json_object_object_get_ex(json, "nonce", &obj) ||
+	    !json_object_is_type(obj, json_type_string))
+		return;
+	free(srv.nonce);
+	srv.nonce = strdup(json_object_get_string(obj));
+	if (!srv.nonce)
+		return;
+	signature = key_sign(srv.conn_key, ENROL_PROOF, srv.nonce);
+	if (!signature)
+		return;
+	proof = json_object_new_object();
+	json_object_object_add(proof, "type", json_object_new_string("proof"));
+	json_object_object_add(proof, "signature", json_object_new_string(signature));
+	free(signature);
+	send_json_force(proof, true);
+}
+
+/* After the welcome: is there a key to change to? */
+static void key_welcomed(void)
+{
+	json_object *json;
+	char *signature;
+
+	if (!srv.conn_key || !srv.newkey.pkey)
+		return;
+	if (srv.conn_key == &srv.newkey) {
+		/* The server has changed the key before, the answer was lost */
+		key_promote();
+		return;
+	}
+	if (!srv.nonce)
+		return;
+	signature = key_sign(&srv.newkey, REKEY_PROOF, srv.nonce);
+	if (!signature)
+		return;
+	json = json_object_new_object();
+	json_object_object_add(json, "type", json_object_new_string("rekey"));
+	json_object_object_add(json, "key", json_object_new_string(srv.newkey.pub));
+	json_object_object_add(json, "signature", json_object_new_string(signature));
+	free(signature);
+	send_json(json);
+}
+
+static void handle_rekeyed(json_object *json)
+{
+	json_object *obj;
+
+	if (!srv.newkey.pkey || srv.conn_key != &srv.key ||
+	    !json_object_object_get_ex(json, "fingerprint", &obj) ||
+	    !json_object_is_type(obj, json_type_string) ||
+	    strcmp(json_object_get_string(obj), srv.newkey.fingerprint))
+		return;
+	key_promote();
+}
+
+/* The server closed the connection because of the key */
+static void key_refused(bool rejected)
+{
+	if (!srv.conn_key)
+		return;
+	if (rejected) {
+		WARN("The server has rejected the device key, fingerprint %s",
+		     srv.conn_key->fingerprint);
+		srv.backoff = RECONNECT_MAX;
+	} else {
+		WARN("The device key waits to be accepted at the server, fingerprint %s",
+		     srv.conn_key->fingerprint);
+	}
+	/*
+	 * With a key to change to: the server may know the other one,
+	 * if the answer to a change got lost.
+	 */
+	if (srv.newkey.pkey)
+		srv.use_newkey = !srv.use_newkey;
+}
+#else
+static void key_select(void) {}
+static void key_welcomed(void) {}
+static void key_refused(bool __attribute__ ((__unused__)) rejected) {}
+#endif
 
 static void send_status(int id, const char *state, int progress, const char *message)
 {
@@ -367,7 +671,10 @@ static void send_hello(void)
 			json_object_new_string(dict_entry_get_value(entry)));
 	}
 	json_object_object_add(json, "attributes", attributes);
-	send_json(json);
+	if (srv.conn_key)
+		json_object_object_add(json, "key", json_object_new_string(srv.conn_key->pub));
+	/* Before the welcome the queue is closed for anything else */
+	send_json_force(json, true);
 }
 
 /*
@@ -392,6 +699,10 @@ static void handle_welcome(json_object *json)
 	srv.backoff = RECONNECT_MIN;
 	srv.last_ping = now_monotonic();
 	INFO("Connected to the server, heartbeat %d s", srv.heartbeat);
+	pthread_mutex_lock(&srv.txlock);
+	srv.txopen = true;
+	pthread_mutex_unlock(&srv.txlock);
+	key_welcomed();
 
 	pthread_mutex_lock(&srv.lock);
 	if (!srv.restart_seen) {
@@ -643,6 +954,12 @@ static void handle_message(const char *text, size_t len)
 		handle_cancel(json);
 	else if (!strcmp(type, "ack"))
 		handle_ack(json);
+#ifdef CONFIG_SURICATTA_BITSTORT_KEY
+	else if (!strcmp(type, "challenge"))
+		handle_challenge(json);
+	else if (!strcmp(type, "rekeyed"))
+		handle_rekeyed(json);
+#endif
 	/* unknown types are ignored */
 out:
 	if (json)
@@ -714,9 +1031,14 @@ static int callback_bitstort(struct lws *wsi, enum lws_callback_reasons reason,
 		const char *token = srv.targettoken ? srv.targettoken : srv.gatewaytoken;
 		char *value;
 
+		if (srv.conn_key) {
+			/* The key is proven after the upgrade */
+			scheme = "DeviceKey";
+			token = "";
+		}
 		if (!token)
 			break;	/* a client certificate */
-		if (asprintf(&value, "%s %s", scheme, token) == ENOMEM_ASPRINTF)
+		if (asprintf(&value, "%s%s%s", scheme, *token ? " " : "", token) == ENOMEM_ASPRINTF)
 			return -1;
 		if (lws_add_http_header_by_token(wsi, WSI_TOKEN_HTTP_AUTHORIZATION,
 						 (unsigned char *)value, strlen(value), p, end)) {
@@ -733,7 +1055,7 @@ static int callback_bitstort(struct lws *wsi, enum lws_callback_reasons reason,
 	case LWS_CALLBACK_CLIENT_ESTABLISHED:
 		srv.last_rx = now_monotonic();
 		/* hello is the first message on a connection */
-		ws_reset_queue(true);
+		ws_reset_queue(false);
 		send_hello();
 		break;
 	case LWS_CALLBACK_CLIENT_RECEIVE:
@@ -752,6 +1074,9 @@ static int callback_bitstort(struct lws *wsi, enum lws_callback_reasons reason,
 			if (code == WS_CLOSE_REVOKED) {
 				WARN("The server refuses this device");
 				srv.backoff = RECONNECT_MAX;
+			} else if (code == WS_CLOSE_KEY_PENDING ||
+				   code == WS_CLOSE_KEY_REJECTED) {
+				key_refused(code == WS_CLOSE_KEY_REJECTED);
 			}
 		}
 		break;
@@ -855,6 +1180,8 @@ static void ws_connect(void)
 					    LCCSCF_ALLOW_INSECURE;
 	}
 
+	if (srv.keyfile)
+		key_select();
 	TRACE("Connecting to %s://%s%s", prot, host, path);
 	if (!lws_client_connect_via_info(&i) && !srv.next_connect) {
 		/* Failed at once and no callback told so */
@@ -913,7 +1240,7 @@ static void *ws_thread(void __attribute__ ((__unused__)) *data)
 				srv.last_rx = now;
 			} else if (now - srv.last_ping >= srv.heartbeat) {
 				srv.last_ping = now;
-				ws_queue(LWS_WRITE_PING, NULL, 0);
+				ws_queue(LWS_WRITE_PING, NULL, 0, false);
 			}
 		}
 
@@ -1208,6 +1535,8 @@ static void server_print_help(void)
 	    "\t                        download (default: %ds).\n"
 	    "\t  -k, --targettoken     Set target token.\n"
 	    "\t  -g, --gatewaytoken    Set gateway token.\n"
+	    "\t  -K, --keyfile         File with the device's key, to enrol at the\n"
+	    "\t                        server without a token. Created if missing.\n"
 	    "\t  -f, --interface       Set the network interface to connect to the server.\n"
 	    "\t  --identify <name> <value> Set an attribute sent to the server.\n",
 	    channel_data_defaults.retries,
@@ -1233,6 +1562,9 @@ static int server_bitstort_settings(void *elem, void  __attribute__ ((__unused__
 	GET_FIELD_STRING_RESET(LIBCFG_PARSER, elem, "gatewaytoken", tmp);
 	if (strlen(tmp))
 		SETSTRING(srv.gatewaytoken, tmp);
+	GET_FIELD_STRING_RESET(LIBCFG_PARSER, elem, "keyfile", tmp);
+	if (strlen(tmp))
+		SETSTRING(srv.keyfile, tmp);
 	/* Variables of the bootloader with the running slot and the boot counter */
 	GET_FIELD_STRING_RESET(LIBCFG_PARSER, elem, "slot-variable", tmp);
 	if (strlen(tmp))
@@ -1270,7 +1602,7 @@ static server_op_res_t server_start(const char *fname, int argc, char *argv[])
 
 	optind = 1;
 	opterr = 0;
-	while ((choice = getopt_long(argc, argv, "t:i:c:u:xr:w:k:g:f:S:",
+	while ((choice = getopt_long(argc, argv, "t:i:c:u:xr:w:k:g:K:f:S:",
 				     long_options, NULL)) != -1) {
 		switch (choice) {
 		case 't':
@@ -1284,6 +1616,9 @@ static server_op_res_t server_start(const char *fname, int argc, char *argv[])
 			break;
 		case 'g':
 			SETSTRING(srv.gatewaytoken, optarg);
+			break;
+		case 'K':
+			SETSTRING(srv.keyfile, optarg);
 			break;
 		case 'c':
 			update_state = (unsigned int)*optarg;
@@ -1353,6 +1688,31 @@ static server_op_res_t server_start(const char *fname, int argc, char *argv[])
 		ERROR("both target and gateway tokens have been provided, "
 		      "but just one at a time is supported.");
 		return SERVER_EINIT;
+	}
+	if (srv.keyfile) {
+#ifdef CONFIG_SURICATTA_BITSTORT_KEY
+		int ret;
+
+		if (srv.targettoken || srv.gatewaytoken) {
+			ERROR("a token and a key file have been provided, "
+			      "but just one at a time is supported.");
+			return SERVER_EINIT;
+		}
+		if (asprintf(&srv.newkeyfile, "%s.new", srv.keyfile) == ENOMEM_ASPRINTF)
+			return SERVER_EINIT;
+		ret = key_load(srv.keyfile, &srv.key);
+		if (ret == -ENOENT) {
+			INFO("No device key in %s, creating one", srv.keyfile);
+			ret = key_create(srv.keyfile, &srv.key);
+		}
+		if (ret)
+			return SERVER_EINIT;
+		INFO("Device key: ECDSA P-256, fingerprint (SHA-256) %s",
+		     srv.key.fingerprint);
+#else
+		ERROR("a key file needs CONFIG_SURICATTA_BITSTORT_KEY");
+		return SERVER_EINIT;
+#endif
 	}
 
 	/* The channel downloads the SWU */
