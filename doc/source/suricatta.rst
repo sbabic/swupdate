@@ -771,6 +771,45 @@ bootloader's environment: their values are reported to the server as the
 running slot and the boot counter. The attributes are read from the
 ``identify`` section.
 
+The server can ask for metrics: numbers about the device, such as its load
+or a temperature. SWUpdate does not measure anything itself. It sends the
+variables of a namespace of libubootenv, named by ``metrics-namespace`` in
+the ``bitstort`` section, at the interval the server names; without the
+setting nothing is sent. ::
+
+    globals :
+    {
+        fwenv-config-location = "/etc/fw_env.yaml";
+    };
+    bitstort :
+    {
+        metrics-namespace = "metrics";
+    };
+
+The namespace is a set of its own in the YAML configuration of libubootenv,
+and a program on the device fills it, with ``fw_setenv`` or with the
+library. Who may write the values is ruled by libubootenv and by the
+permissions of the files. The values change often: put the set on a file in
+a filesystem in memory, not on flash. ::
+
+    metrics:
+      size : 0x1000
+      lockfile : /run/metrics.lock
+      devices:
+        - path : /run/metrics.env
+
+    # once after each start: the file, and an empty set in it
+    truncate -s 4096 /run/metrics.env
+    fw_setenv -c /etc/fw_env.yaml -m metrics -f /dev/null started 1
+    # then, whenever there is a new value
+    fw_setenv -c /etc/fw_env.yaml -m metrics load1 0.42
+
+A variable is sent when its name is up to 40 characters of ``a-z``, ``0-9``,
+``_`` and ``.`` starting with a letter, and its value is a number; anything
+else is left out, as is what goes beyond 32 values. SWUpdate sends what it
+finds: a value that is no longer updated is sent again and again, so a
+program that stops measuring should remove its variables.
+
 With ``-K`` (``CONFIG_SURICATTA_BITSTORT_KEY``, it needs OpenSSL) the device
 enrols with a key of its own and no token has to be put on it. The file
 holds an ECDSA P-256 private key in PEM; if it is missing, the key is

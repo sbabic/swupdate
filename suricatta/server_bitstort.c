@@ -128,6 +128,7 @@ static struct {
 	char *slotvar;
 	char *bootcountvar;
 	struct dict identify;
+	char *metrics_ns;		/* namespace with the metrics; none: nothing is sent */
 	channel_t *channel;
 
 	/*
@@ -168,6 +169,8 @@ static struct {
 	time_t last_ping;
 	time_t next_connect;
 	int backoff;
+	int metrics_interval;		/* 0: the server wants no metrics */
+	time_t next_metrics;
 	char *rxbuf;
 	size_t rxlen;
 	bool rxdrop;
@@ -680,6 +683,84 @@ static void send_hello(void)
 /*
  * Messages of the server, websocket thread
  */
+/*
+ * Metrics: numbers about the device, sent when the server asks for them
+ * in welcome. SWUpdate does not measure anything: it sends the variables
+ * of a namespace of libubootenv, which a program on the device fills
+ * (fw_setenv -m <namespace>, or the library). Who may write them is
+ * ruled there.
+ */
+#define METRICS_MAX		32	/* values in a sample */
+#define METRICS_NAME_MAX	40
+
+static bool metric_name_valid(const char *name)
+{
+	size_t i, len = strlen(name);
+
+	if (!len || len > METRICS_NAME_MAX || name[0] < 'a' || name[0] > 'z')
+		return false;
+	for (i = 1; i < len; i++) {
+		char c = name[i];
+
+		if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+		      c == '_' || c == '.'))
+			return false;
+	}
+	return true;
+}
+
+static void send_metrics(void)
+{
+	struct uboot_ctx *ctx = NULL;
+	json_object *json, *values;
+	void *entry = NULL;
+	int count = 0;
+
+	if (swupdate_vars_initialize(&ctx, srv.metrics_ns)) {
+		if (ctx)
+			libuboot_exit(ctx);
+		return;
+	}
+
+	values = json_object_new_object();
+	while ((entry = libuboot_iterator(ctx, entry)) != NULL) {
+		const char *name = libuboot_getname(entry);
+		const char *value = libuboot_getvalue(entry);
+		char *end;
+		double number;
+
+		if (!name || !value)
+			continue;
+		errno = 0;
+		number = strtod(value, &end);
+		if (!metric_name_valid(name) || end == value || *end != '\0' ||
+		    errno == ERANGE || number != number ||
+		    number - number != 0) {
+			TRACE("Metrics: %s=%s is not a name with a number, not sent",
+			      name, value);
+			continue;
+		}
+		if (count == METRICS_MAX) {
+			WARN("Metrics: more than %d values in %s, the rest is not sent",
+			     METRICS_MAX, srv.metrics_ns);
+			break;
+		}
+		json_object_object_add(values, name, json_object_new_double(number));
+		count++;
+	}
+	libuboot_close(ctx);
+	libuboot_exit(ctx);
+
+	if (!count) {
+		json_object_put(values);
+		return;
+	}
+	json = json_object_new_object();
+	json_object_object_add(json, "type", json_object_new_string("metrics"));
+	json_object_object_add(json, "values", values);
+	send_json(json);
+}
+
 static void handle_welcome(json_object *json)
 {
 	json_object *obj;
@@ -694,6 +775,13 @@ static void handle_welcome(json_object *json)
 	}
 	if (json_object_object_get_ex(json, "open", &obj))
 		open = json_object_get_int(obj);
+	/* How often the server wants metrics; not at all without it */
+	srv.metrics_interval = 0;
+	if (srv.metrics_ns && json_object_object_get_ex(json, "metrics", &obj)) {
+		int interval = json_object_get_int(obj);
+		if (interval >= 10 && interval <= 86400)
+			srv.metrics_interval = interval;
+	}
 
 	srv.welcomed = true;
 	srv.backoff = RECONNECT_MIN;
@@ -1242,6 +1330,14 @@ static void *ws_thread(void __attribute__ ((__unused__)) *data)
 				srv.last_ping = now;
 				ws_queue(LWS_WRITE_PING, NULL, 0, false);
 			}
+			/*
+			 * The time of the next sample outlives a connection: a
+			 * device that reconnects often does not send more.
+			 */
+			if (srv.metrics_interval && now >= srv.next_metrics) {
+				srv.next_metrics = now + srv.metrics_interval;
+				send_metrics();
+			}
 		}
 
 #if LWS_LIBRARY_VERSION_NUMBER >= 4001000
@@ -1566,6 +1662,10 @@ static int server_bitstort_settings(void *elem, void  __attribute__ ((__unused__
 	if (strlen(tmp))
 		SETSTRING(srv.keyfile, tmp);
 	/* Variables of the bootloader with the running slot and the boot counter */
+	/* Namespace of libubootenv with the metrics to send */
+	GET_FIELD_STRING_RESET(LIBCFG_PARSER, elem, "metrics-namespace", tmp);
+	if (strlen(tmp))
+		SETSTRING(srv.metrics_ns, tmp);
 	GET_FIELD_STRING_RESET(LIBCFG_PARSER, elem, "slot-variable", tmp);
 	if (strlen(tmp))
 		SETSTRING(srv.slotvar, tmp);
@@ -1683,6 +1783,12 @@ static server_op_res_t server_start(const char *fname, int argc, char *argv[])
 		ERROR("The certificate of a server given by an IPv6 address cannot be "
 		      "checked: use a host name in the URL, or -x");
 		return SERVER_EINIT;
+	}
+	if (srv.metrics_ns && !swupdate_vars_namespace_exists(srv.metrics_ns)) {
+		ERROR("metrics-namespace %s is not in %s, no metrics are sent",
+		      srv.metrics_ns, get_fwenv_config());
+		free(srv.metrics_ns);
+		srv.metrics_ns = NULL;
 	}
 	if (srv.targettoken && srv.gatewaytoken) {
 		ERROR("both target and gateway tokens have been provided, "
