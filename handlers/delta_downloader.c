@@ -62,6 +62,7 @@ extern channel_op_res_t channel_curl_init(void);
 static channel_data_t channel_data_defaults = {
 					.debug = false,
 					.source=SOURCE_CHUNKS_DOWNLOADER,
+					.strictssl = true,
 					.retries=CHANNEL_DEFAULT_RESUME_TRIES,
 					.retry_sleep=
 						CHANNEL_DEFAULT_RESUME_DELAY,

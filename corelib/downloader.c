@@ -42,6 +42,7 @@ static struct option long_options[] = {
 static channel_data_t channel_options = {
 	.source = SOURCE_DOWNLOADER,
 	.debug = false,
+	.strictssl = true,
 	.retries = DL_DEFAULT_RETRIES,
 	.retry_sleep = CHANNEL_DEFAULT_RESUME_DELAY,
 	.low_speed_timeout = DL_LOWSPEED_TIME,
