@@ -256,6 +256,19 @@ static void test_progthr_failure_escaped_error_limit(void **state)
 	}
 }
 
+/* Empty messages must consume budget and eventually evict an older error. */
+static void test_progthr_failure_empty_error_budget(void **state)
+{
+	const char *errors[PRINFOSIZE + 1];
+	size_t capacity = (PRINFOSIZE - sizeof("{ \"errors\": []}") + 1) / 3;
+
+	(void)state;
+	errors[0] = "older diagnostic";
+	for (size_t i = 1; i < ARRAY_SIZE(errors); i++)
+		errors[i] = "";
+	check_failure_errors(errors, ARRAY_SIZE(errors), &errors[1], capacity);
+}
+
 static volatile bool stop_logging;
 
 /* the notifiers take the progress lock for every progress event */
@@ -385,6 +398,7 @@ int main(void)
 		cmocka_unit_test(test_progthr_failure_oversized_error),
 		cmocka_unit_test(test_progthr_failure_errors_exceed_buffer),
 		cmocka_unit_test(test_progthr_failure_escaped_error_limit),
+		cmocka_unit_test(test_progthr_failure_empty_error_budget),
 	};
 	return cmocka_run_group_tests_name("progress_thread", tests, progthr_group_setup,
 					   progthr_group_teardown);

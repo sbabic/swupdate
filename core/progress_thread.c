@@ -36,6 +36,8 @@
 #include <systemd/sd-daemon.h>
 #endif
 
+#define ERROR_ENTRY_OVERHEAD 3 /* two quotes and a comma */
+
 /*
  * Collect errors during an update session
  */
@@ -57,7 +59,7 @@ struct swupdate_progress {
 	struct pollfd *conns; /* [0] is the listening socket, then the clients */
 	unsigned int nconns;
 	struct errors_list errs;
-	size_t errs_size; /* sum of the lengths of the collected errors */
+	size_t errs_size; /* collected text plus JSON entry overhead */
 	/* no logging while held, an ERROR() locks it via the progress notifier */
 	pthread_mutex_t lock;
 	bool step_running;
@@ -92,6 +94,7 @@ static void clean_errlist(void) {
  */
 static void insert_errmsg(const char *msg) {
 	struct update_error *err = (struct update_error *)calloc(1, sizeof(*err));
+	size_t len = strlen(msg);
 
 	/*
 	 * in case of error, silent quit. OOM will be raised
@@ -105,16 +108,17 @@ static void insert_errmsg(const char *msg) {
 	 * drop the oldest ones, so that the list does not grow without limit
 	 * between two updates and the last errors are kept.
 	 */
-	if (strlen(msg) >= sizeof(progress.msg.info)) {
+	if (len >= sizeof(progress.msg.info) - ERROR_ENTRY_OVERHEAD) {
 		free(err);
 		return;
 	}
+	len += ERROR_ENTRY_OVERHEAD;
 	while (!SIMPLEQ_EMPTY(&progress.errs) &&
-	       progress.errs_size + strlen(msg) >= sizeof(progress.msg.info)) {
+	       progress.errs_size + len >= sizeof(progress.msg.info)) {
 		struct update_error *old = SIMPLEQ_FIRST(&progress.errs);
 
 		SIMPLEQ_REMOVE_HEAD(&progress.errs, next);
-		progress.errs_size -= strlen(old->strerr);
+		progress.errs_size -= strlen(old->strerr) + ERROR_ENTRY_OVERHEAD;
 		free(old->strerr);
 		free(old);
 	}
@@ -125,7 +129,7 @@ static void insert_errmsg(const char *msg) {
 		return;
 	}
 
-	progress.errs_size += strlen(msg);
+	progress.errs_size += len;
 	SIMPLEQ_INSERT_TAIL(&progress.errs, err, next);
 }
 
