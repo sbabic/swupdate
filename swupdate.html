@@ -6,7 +6,7 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>SWUpdate: software update for embedded system &mdash; Embedded Software Update Documentation 2026.12.1 documentation</title>
+  <title>SWUpdate: software update for embedded system &mdash; Embedded Software Update Documentation 2026.12.2 documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=03e43079" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=98b44b8a" />
 
@@ -14,7 +14,7 @@
     <link rel="shortcut icon" href="_static/SWUpdate.ico"/>
       <script src="_static/jquery.js?v=958b65b0"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=86653950"></script>
+      <script src="_static/documentation_options.js?v=b19db33a"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -326,7 +326,9 @@ in the description of the single image.</p>
 (<a class="reference external" href="https://github.com/json-c/json-c">https://github.com/json-c/json-c</a>)</p></li>
 </ul>
 <p>Further library dependencies may be required when activating more
-SWUpdate features, see the next section on <a class="reference internal" href="#configuring-swupdate">Configuring SWUpdate</a>.</p>
+SWUpdate features, see the next section on <a class="reference internal" href="#configuring-swupdate">Configuring SWUpdate</a>.
+If OpenSSL is used as crypto library, version 1.1.0 or later is
+required.</p>
 </section>
 <section id="configuring-swupdate">
 <h3>Configuring SWUpdate<a class="headerlink" href="#configuring-swupdate" title="Link to this heading"></a></h3>
@@ -999,8 +1001,7 @@ or GB/s. Examples:
 <section id="webserver-command-line-parameters">
 <h4>Webserver command line parameters<a class="headerlink" href="#webserver-command-line-parameters" title="Link to this heading"></a></h4>
 <p>Example: <code class="docutils literal notranslate"><span class="pre">swupdate</span> <span class="pre">-w</span> <span class="pre">&quot;-r</span> <span class="pre">/www</span> <span class="pre">-p</span> <span class="pre">8080&quot;</span></code></p>
-<p>Arguments only available with Mongoose are marked with ‘#’.
-Mandatory arguments are marked with ‘*’:</p>
+<p>Mandatory arguments are marked with ‘*’:</p>
 <table class="docutils align-default">
 <thead>
 <tr class="row-odd"><th class="head"><p>Parameter</p></th>
@@ -1041,7 +1042,11 @@ update is aborted. Default=0 (unlimited)</p></td>
 </tr>
 <tr class="row-even"><td><p>–auth-domain &lt;string&gt;</p></td>
 <td><p>string</p></td>
-<td><p># Set authentication domain
+<td><p>Set authentication domain. Must be set
+together with a global authorization file,
+otherwise access is denied.
+lws has to be configured to support server
+side Digest auth to support this.
 Default: none</p></td>
 </tr>
 <tr class="row-odd"><td><dl class="option-list">
@@ -1051,7 +1056,8 @@ Default: none</p></td>
 </dl>
 </td>
 <td><p>string</p></td>
-<td><p># Set authentication file if any
+<td><p>Path to the global authorization file
+(htdigest format, see htdigest(1)).
 Default: none</p></td>
 </tr>
 <tr class="row-even"><td><dl class="option-list">
@@ -1062,9 +1068,16 @@ Default: none</p></td>
 </td>
 <td><p>string</p></td>
 <td><p>Origin (scheme://host[:port]) allowed to
-upload and restart from a browser. “*”
-disables the check. Default: the Origin
-must match the Host header.</p></td>
+upload and restart from a browser. Also
+applies to WebSocket progress connections
+(currently only with the Mongoose
+backend). A dashboard on another origin
+must set this option to its origin to
+receive progress updates. Required behind
+a reverse proxy that changes the Host
+header. “*” disables the check. By
+default, Origin must match the Host
+header.</p></td>
 </tr>
 </tbody>
 </table>

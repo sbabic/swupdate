@@ -221,6 +221,8 @@ There are only a few libraries strictly required to compile SWUpdate:
 
 Further library dependencies may be required when activating more
 SWUpdate features, see the next section on `Configuring SWUpdate`_.
+If OpenSSL is used as crypto library, version 1.1.0 or later is
+required.
 
 
 Configuring SWUpdate
@@ -714,7 +716,6 @@ Webserver command line parameters
 
 Example: ``swupdate -w "-r /www -p 8080"``
 
-Arguments only available with Mongoose are marked with '\#'.
 Mandatory arguments are marked with '\*':
 
 +-------------------------+----------+--------------------------------------------+
@@ -738,16 +739,28 @@ Mandatory arguments are marked with '\*':
 |                         |          | clients stops to send data. If hit, an     |
 |                         |          | update is aborted. Default=0 (unlimited)   |
 +-------------------------+----------+--------------------------------------------+
-| --auth-domain <string>  | string   | \# Set authentication domain               |
+| --auth-domain <string>  | string   | Set authentication domain. Must be set     |
+|                         |          | together with a global authorization file, |
+|                         |          | otherwise access is denied.                |
+|                         |          | lws has to be configured to support server |
+|                         |          | side Digest auth to support this.          |
 |                         |          | Default: none                              |
 +-------------------------+----------+--------------------------------------------+
-| --global-auth-file      | string   | \# Set authentication file if any          |
-|  <string>               |          | Default: none                              |
+| --global-auth-file      | string   | Path to the global authorization file      |
+|  <string>               |          | (htdigest format, see htdigest(1)).        |
+|                         |          | Default: none                              |
 +-------------------------+----------+--------------------------------------------+
 | --allowed-origin        | string   | Origin (scheme://host[:port]) allowed to   |
-|  <string>               |          | upload and restart from a browser. "*"     |
-|                         |          | disables the check. Default: the Origin    |
-|                         |          | must match the Host header.                |
+|  <string>               |          | upload and restart from a browser. Also    |
+|                         |          | applies to WebSocket progress connections  |
+|                         |          | (currently only with the Mongoose          |
+|                         |          | backend). A dashboard on another origin    |
+|                         |          | must set this option to its origin to      |
+|                         |          | receive progress updates. Required behind  |
+|                         |          | a reverse proxy that changes the Host      |
+|                         |          | header. "*" disables the check. By         |
+|                         |          | default, Origin must match the Host        |
+|                         |          | header.                                    |
 +-------------------------+----------+--------------------------------------------+
 
 systemd Integration

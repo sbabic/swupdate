@@ -1702,6 +1702,14 @@ The resulting header file must be packed inside the SWU.
    |             |             | or it can be set to "detect" and the handler       |
    |             |             | will try to find the effective size of fs.         |
    +-------------+-------------+----------------------------------------------------+
+   | resume      | string      | "true", default is not set. Chunks left on         |
+   |             |             | "device" by an interrupted update are reused,      |
+   |             |             | starting at "offset", up to the first chunk that   |
+   |             |             | does not match. Only supported with chain = "raw". |
+   |             |             | "device" must be the destination of the            |
+   |             |             | interrupted update. It is read back before the     |
+   |             |             | update starts.                                     |
+   +-------------+-------------+----------------------------------------------------+
 
 
 Example:

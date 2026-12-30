@@ -6,7 +6,7 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Update images from verified source &mdash; Embedded Software Update Documentation 2026.12.1 documentation</title>
+  <title>Update images from verified source &mdash; Embedded Software Update Documentation 2026.12.2 documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=03e43079" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=98b44b8a" />
 
@@ -14,7 +14,7 @@
     <link rel="shortcut icon" href="_static/SWUpdate.ico"/>
       <script src="_static/jquery.js?v=958b65b0"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=86653950"></script>
+      <script src="_static/documentation_options.js?v=b19db33a"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -309,8 +309,37 @@ is in GPG_HOMEDIR, while the signing key is found in GPG_KEY.</p>
 </section>
 <section id="building-a-signed-swu-image">
 <h2>Building a signed SWU image<a class="headerlink" href="#building-a-signed-swu-image" title="Link to this heading"></a></h2>
-<p>There are two files, sw-description and its signature sw-description.sig.
-The signature file must always directly follow the description file.</p>
+<p>Start the archive with <code class="docutils literal notranslate"><span class="pre">sw-description</span></code>, <code class="docutils literal notranslate"><span class="pre">sw-description.sig</span></code>, and
+optionally <code class="docutils literal notranslate"><span class="pre">sw-description.sig1</span></code> through <code class="docutils literal notranslate"><span class="pre">.sig4</span></code> in order without gaps,
+before any payloads. All signatures cover the same manifest.</p>
+<p>Index 0 (default) verifies the canonical signature and skips unreferenced
+numbered entries without enforcing slot rules. Index 1-4 verifies only
+the selected slot with the configured provider: no fallback. For example:</p>
+<div class="highlight-default notranslate"><div class="highlight"><pre><span></span><span class="nb">globals</span> <span class="p">:</span> <span class="p">{</span>
+    <span class="n">signature</span><span class="o">-</span><span class="n">index</span> <span class="o">=</span> <span class="mi">1</span><span class="p">;</span>
+    <span class="n">digest</span><span class="o">-</span><span class="n">provider</span> <span class="o">=</span> <span class="s2">&quot;opensslCMS&quot;</span><span class="p">;</span>
+    <span class="n">ca</span><span class="o">-</span><span class="n">path</span> <span class="o">=</span> <span class="s2">&quot;/etc/swupdate-cms-ca.pem&quot;</span><span class="p">;</span>
+    <span class="n">cert</span><span class="o">-</span><span class="n">purpose</span> <span class="o">=</span> <span class="s2">&quot;codeSigning&quot;</span><span class="p">;</span>
+<span class="p">};</span>
+</pre></div>
+</div>
+<p>At a nonzero index, every signature including the skipped canonical one
+must be smaller than 1 MiB and any positive <code class="docutils literal notranslate"><span class="pre">sw-description-max-size</span></code>.
+Four slots allow overlapping key generations without an unbounded scan;
+the size limit bounds bytes read and cached.</p>
+<p>With a nonzero index, SWUpdate checks the initial signature group before
+the pre-update command. Later misplaced entries can still fail the update
+after a direct-stream write. With <code class="docutils literal notranslate"><span class="pre">-o</span></code>, a later validation error can
+leave a rejected archive at the output path.</p>
+<p>To retire RSA, ship RSA in the canonical slot and CMS in slot 1, then use
+CMS in both slots to install index 0 once legacy RSA devices no longer
+need new releases. Ship CMS only in the canonical slot once all supported
+devices and recovery paths can use index 0. CMS verification rejects
+RSA-only releases, not older releases with a valid selected CMS signature;
+use <code class="docutils literal notranslate"><span class="pre">no-downgrading</span></code> for version policy.</p>
+<p>Unsigned builds ignore <code class="docutils literal notranslate"><span class="pre">signature-index</span></code>. When description encryption
+is enabled, the signatures cover the plaintext description, which is
+decrypted before verification. The signature entries are not encrypted.</p>
 <p>Each image inside sw-description must have the attribute “sha256”, with the
 SHA256 sum of the image. If an image does not have the sha256 attribute,
 the whole compound image results as not verified and SWUpdate stops
@@ -377,10 +406,12 @@ If activated, SWUpdate will always check the compound image. For security reason
 it is not possible to disable the check at runtime.</p>
 <p>For RSA and CMS signing, the -k parameter (public key file) is mandatory and the program stops
 if the public key is not passed. For CMS signing, CONFIG_SIGALG_CMS needs to be enabled.</p>
-<p>When using CMS with OpenSSL, revocation checking can be enabled by passing
-<code class="docutils literal notranslate"><span class="pre">--crl-path</span></code> to SWUpdate. The file may contain one or more CRLs in PEM format,
-or a single CRL in DER format. If the signer certificate is revoked,
-verification fails.</p>
+<p>When using CMS with OpenSSL or mbedTLS, revocation checking can be enabled by
+passing <code class="docutils literal notranslate"><span class="pre">--crl-path</span></code> to SWUpdate. The file may contain one or more CRLs in PEM
+format, or a single CRL in DER format. If the signer certificate is revoked,
+verification fails, and it fails as well if the file has no CRL of the issuer
+of the signer certificate. The wolfSSL backend does not support CRLs: SWUpdate
+does not start if <code class="docutils literal notranslate"><span class="pre">--crl-path</span></code> is set with it.</p>
 <div class="highlight-default notranslate"><div class="highlight"><pre><span></span><span class="n">swupdate</span> <span class="o">-</span><span class="n">i</span> <span class="n">image</span><span class="o">.</span><span class="n">swu</span> <span class="o">-</span><span class="n">k</span> <span class="o">/</span><span class="n">etc</span><span class="o">/</span><span class="n">swupdate</span><span class="o">/</span><span class="n">ca</span><span class="o">-</span><span class="n">chain</span><span class="o">.</span><span class="n">pem</span> \
          <span class="o">--</span><span class="n">crl</span><span class="o">-</span><span class="n">path</span> <span class="o">/</span><span class="n">etc</span><span class="o">/</span><span class="n">swupdate</span><span class="o">/</span><span class="n">revocations</span><span class="o">.</span><span class="n">pem</span>
 </pre></div>
@@ -395,7 +426,9 @@ intermediate CA in the trust chain requires enabling full-chain checking
 with <code class="docutils literal notranslate"><span class="pre">X509_V_FLAG_CRL_CHECK_ALL</span></code>.</p>
 <p>By default, SWUpdate sets only <code class="docutils literal notranslate"><span class="pre">X509_V_FLAG_CRL_CHECK</span></code>. To enable
 full-chain checks, pass <code class="docutils literal notranslate"><span class="pre">--crl-check-all</span></code> (or set
-<code class="docutils literal notranslate"><span class="pre">crl-check-all</span> <span class="pre">=</span> <span class="pre">true</span></code> in the <code class="docutils literal notranslate"><span class="pre">globals</span></code> section of <code class="docutils literal notranslate"><span class="pre">swupdate.cfg</span></code>).</p>
+<code class="docutils literal notranslate"><span class="pre">crl-check-all</span> <span class="pre">=</span> <span class="pre">true</span></code> in the <code class="docutils literal notranslate"><span class="pre">globals</span></code> section of <code class="docutils literal notranslate"><span class="pre">swupdate.cfg</span></code>).
+With mbedTLS, the intermediate CAs must be in the file passed with <code class="docutils literal notranslate"><span class="pre">-k</span></code>;
+<code class="docutils literal notranslate"><span class="pre">--crl-check-all</span></code> checks them against the CRLs, too.</p>
 <div class="highlight-default notranslate"><div class="highlight"><pre><span></span><span class="n">swupdate</span> <span class="o">-</span><span class="n">i</span> <span class="n">image</span><span class="o">.</span><span class="n">swu</span> <span class="o">-</span><span class="n">k</span> <span class="o">/</span><span class="n">etc</span><span class="o">/</span><span class="n">swupdate</span><span class="o">/</span><span class="n">ca</span><span class="o">-</span><span class="n">chain</span><span class="o">.</span><span class="n">pem</span> \
          <span class="o">--</span><span class="n">crl</span><span class="o">-</span><span class="n">path</span> <span class="o">/</span><span class="n">etc</span><span class="o">/</span><span class="n">swupdate</span><span class="o">/</span><span class="n">revocations</span><span class="o">.</span><span class="n">pem</span> \
          <span class="o">--</span><span class="n">crl</span><span class="o">-</span><span class="n">check</span><span class="o">-</span><span class="nb">all</span>
