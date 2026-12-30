@@ -5,9 +5,12 @@
 # Integration tests for the SWUpdate webserver.
 #
 # Usage: test_webserver.sh [swupdate call with arguments other than -w]
+#
+# The webserver listens on 127.0.0.1:18080; set SWUPDATE_TEST_PORT to use
+# another port, for example if 18080 is used by another program.
 
 SWUPDATE=$*
-PORT=18080
+PORT=${SWUPDATE_TEST_PORT:-18080}
 BASE_URL="http://127.0.0.1:$PORT"
 DOCROOT=
 SWUPDATE_PID=
@@ -38,12 +41,23 @@ echo "canary" > "$(dirname "$DOCROOT")/passwd"
 FAKE_SWU=$(mktemp --suffix=.swu)
 echo "not a real swu" > "$FAKE_SWU"
 
+# The tests must not talk to another server on the same port
+curl -s --max-time 1 -o /dev/null "$BASE_URL/" >/dev/null 2>&1
+if [ $? -ne 7 ]; then
+	echo "FAIL setup: port $PORT is already in use, set SWUPDATE_TEST_PORT"
+	exit 1
+fi
+
 $SWUPDATE -w "-p $PORT -r $DOCROOT" >/dev/null 2>&1 &
 SWUPDATE_PID=$!
 
 # Wait up to 10 s for the server to start accepting connections
 i=0
 while ! curl -sf --max-time 1 "$BASE_URL/index.html" >/dev/null 2>&1; do
+	if ! kill -0 "$SWUPDATE_PID" 2>/dev/null; then
+		echo "FAIL setup: swupdate exited before the webserver was ready"
+		exit 1
+	fi
 	i=$((i + 1))
 	if [ "$i" -ge 10 ]; then
 		echo "FAIL setup: webserver not ready after 10 s"
