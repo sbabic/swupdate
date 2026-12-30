@@ -64,6 +64,7 @@ $_SUDO apt-get -qq update && apt-get install --yes --no-install-recommends \
         uuid-dev \
 	xxd \
         zlib1g-dev \
+        zstd \
     && rm -rf /var/lib/apt/lists/*
 # packages are too old in Ubuntu Noble and Debian Bookworm
 if ! grep -qP "VERSION_CODENAME=(noble|bookworm)" /etc/os-release; then

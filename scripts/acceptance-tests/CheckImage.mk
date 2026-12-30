@@ -75,6 +75,32 @@ tests-$(CONFIG_SURICATTA) += InvOptsCheckWithSur
 tests-$(CONFIG_SIGALG_CMS) += InvSigNameCheck
 tests-$(CONFIG_SIGALG_CMS) += ValidSigNameCheck
 
+# Install signed, symmetrically encrypted images with a local test certificate.
+ifeq ($(CONFIG_ENCRYPTED_IMAGES)$(CONFIG_SIGNED_IMAGES)$(CONFIG_SIGALG_CMS)$(CONFIG_SSL_IMPL_OPENSSL)$(CONFIG_LIBCONFIG)$(CONFIG_RAW),yyyyyy)
+ifneq ($(CONFIG_ASYM_ENCRYPTED_SW_DESCRIPTION),y)
+# These fixtures have one classic CMS signer, not a hybrid signature.
+ifneq ($(CONFIG_CMS_REQUIRE_HYBRID_PQC),y)
+ifeq ($(subst ",,$(CONFIG_SOCKET_CTRL_PATH)$(CONFIG_SOCKET_PROGRESS_PATH)),)
+tests-y += SignedEncryptionTest
+endif
+endif
+endif
+endif
+
+quiet_cmd_signed_encryption_test = RUN     $@
+      cmd_signed_encryption_test = python3 \
+	$(srctree)/scripts/acceptance-tests/test_signed_encryption.py \
+	$(abspath ./swupdate) \
+	$(if $(CONFIG_ENCRYPTED_SW_DESCRIPTION),--encrypt-description) \
+	$(if $(CONFIG_HW_COMPATIBILITY),--hardware-check) \
+	$(if $(CONFIG_GUNZIP),--gzip) $(if $(CONFIG_ZSTD),--zstd) \
+	$(if $(CONFIG_SHELLSCRIPTHANDLER),--shellscripts)
+
+PHONY += SignedEncryptionTest
+SignedEncryptionTest: FORCE
+	$(call cmd,signed_encryption_test)
+
+
 #
 # file not found test
 #
