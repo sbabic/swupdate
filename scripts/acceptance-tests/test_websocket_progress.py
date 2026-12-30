@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Michael Glembotzki <Michael.Glembotzki@iris-sensing.com>
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Integration tests for the SWUpdate WebSocket progress connection.
 
@@ -18,6 +19,7 @@ import subprocess
 import time
 import unittest
 import urllib.request
+from unittest.mock import Mock, patch
 
 import test_http_upload as fixture
 
@@ -185,14 +187,22 @@ ssize_t read(int fd, void *buf, size_t count) {
                 return b''
 
     def assert_protocol_error(self, ws):
-        ws.sock.settimeout(1)
-        try:
-            opcode, _ = ws.frame()
-        except (EOFError, ConnectionResetError):
-            return
-        except TimeoutError:
-            self.fail('Invalid WebSocket frame left the connection open')
-        self.assertEqual(opcode, 8, 'Invalid WebSocket frame should close the connection')
+        deadline = time.monotonic() + 1
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            ws.sock.settimeout(remaining)
+            try:
+                opcode, _ = ws.frame()
+            except (EOFError, ConnectionResetError):
+                return
+            except TimeoutError:
+                break
+            if opcode == 8:
+                return
+            # Progress/log frames may already be queued ahead of the close.
+        self.fail('Invalid WebSocket frame left the connection open')
 
     def upload_and_collect(self, conn, archive=None, expected='SUCCESS'):
         # The progress subscription reconnects at one-second intervals.
@@ -1069,6 +1079,40 @@ ssize_t read(int fd, void *buf, size_t count) {
         self.assert_ws_ping(ws)
         self.assert_no_http_action(start)
         self.assert_server_healthy()
+
+
+class WebSocketCloseAssertionTest(unittest.TestCase):
+    """Check the close assertion without a server or malformed network input."""
+
+    def test_queued_data_before_connection_closes(self):
+        for frames in (
+            [(8, b'')],
+            [(1, b'log'), (2, b'data'), (0, b'data'), (8, b'')],
+            [(1, b'progress'), EOFError()],
+            [(1, b'progress'), ConnectionResetError()],
+        ):
+            with self.subTest(frames=frames):
+                ws = Mock()
+                ws.frame.side_effect = frames
+                WebSocketProgressTest.assert_protocol_error(self, ws)
+                self.assertEqual(ws.frame.call_count, len(frames))
+
+    def test_data_without_close_still_fails_on_socket_timeout(self):
+        ws = Mock()
+        ws.frame.side_effect = [(1, b'log'), TimeoutError()]
+        with self.assertRaisesRegex(AssertionError, 'left the connection open'):
+            WebSocketProgressTest.assert_protocol_error(self, ws)
+        self.assertEqual(ws.frame.call_count, 2)
+
+    def test_data_does_not_restart_the_overall_deadline(self):
+        ws = Mock()
+        ws.frame.return_value = (1, b'log')
+        with patch.object(time, 'monotonic', side_effect=[0, 0.25, 0.75, 1.25]):
+            with self.assertRaisesRegex(AssertionError, 'left the connection open'):
+                WebSocketProgressTest.assert_protocol_error(self, ws)
+        self.assertEqual(ws.frame.call_count, 2)
+        self.assertEqual([call.args[0] for call in ws.sock.settimeout.call_args_list],
+                         [0.75, 0.25])
 
 
 if __name__ == '__main__':
