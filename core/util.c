@@ -1319,9 +1319,13 @@ int read_lines_notify(int fd, char *buf, int buf_size, int *buf_offset,
 		      LOGLEVEL level)
 {
 	int n;
-	int offset = *buf_offset;
+	int offset;
 	int print_last = 0;
 
+	if (!buf || !buf_offset || buf_size < 2 ||
+	    *buf_offset < 0 || *buf_offset >= buf_size - 1)
+		return -EINVAL;
+	offset = *buf_offset;
 	n = read(fd, &buf[offset], buf_size - offset - 1);
 	if (n <= 0)
 		return n < 0 ? -errno : 0;

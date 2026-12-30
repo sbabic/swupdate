@@ -1149,8 +1149,82 @@ static void test_util_mkpath_existing_file_and_parent_error(void **state)
 	assert_int_equal(access(child, F_OK), -1);
 }
 
+static void test_util_read_lines_fragmented_and_binary(void **state)
+{
+	(void)state;
+	int fds[2], offset = 0;
+	char buffer[64] = { 0 };
+	const unsigned char binary[] = { 'a', 0, 'b', '\n' };
 
+	assert_int_equal(pipe(fds), 0);
+	assert_int_equal(write(fds[1], "first\npart", 10), 10);
+	assert_int_equal(read_lines_notify(fds[0], buffer, sizeof(buffer), &offset, TRACELEVEL), 6);
+	assert_int_equal(offset, 4);
+	assert_string_equal(buffer, "part");
+	assert_int_equal(write(fds[1], "ial\nlast\n", 9), 9);
+	assert_int_equal(read_lines_notify(fds[0], buffer, sizeof(buffer), &offset, TRACELEVEL), 13);
+	assert_int_equal(offset, 0);
+	assert_string_equal(buffer, "partial\nlast\n");
+	assert_int_equal(write(fds[1], binary, sizeof(binary)), sizeof(binary));
+	assert_int_equal(read_lines_notify(fds[0], buffer, sizeof(buffer), &offset, TRACELEVEL), 4);
+	assert_int_equal(offset, 0);
+	assert_string_equal(buffer, "a@b\n");
+	close(fds[1]);
+	errno = 0;
+	assert_int_equal(read_lines_notify(fds[0], buffer, sizeof(buffer), &offset, TRACELEVEL), 0);
+	close(fds[0]);
+}
 
+static void test_util_read_lines_full_buffer(void **state)
+{
+	(void)state;
+	int fds[2], offset = 0;
+	char buffer[8] = { 0 };
+
+	assert_int_equal(pipe(fds), 0);
+	/* An overlong line must make progress even without a newline. */
+	assert_int_equal(write(fds[1], "abcdefghij\n", 11), 11);
+	assert_int_equal(read_lines_notify(fds[0], buffer, sizeof(buffer), &offset, TRACELEVEL), 7);
+	assert_int_equal(offset, 0);
+	assert_string_equal(buffer, "abcdefg");
+	assert_int_equal(read_lines_notify(fds[0], buffer, sizeof(buffer), &offset, TRACELEVEL), 4);
+	assert_int_equal(offset, 0);
+	assert_string_equal(buffer, "hij\n");
+	/* EOF leaves an unfinished line available to the caller. */
+	assert_int_equal(write(fds[1], "tail", 4), 4);
+	assert_int_equal(read_lines_notify(fds[0], buffer, sizeof(buffer), &offset, TRACELEVEL), 0);
+	assert_int_equal(offset, 4);
+	close(fds[1]);
+	errno = 0;
+	assert_int_equal(read_lines_notify(fds[0], buffer, sizeof(buffer), &offset, TRACELEVEL), 0);
+	assert_int_equal(offset, 4);
+	assert_string_equal(buffer, "tail");
+	close(fds[0]);
+}
+
+static void test_util_nonblocking_and_read_line_errors(void **state)
+{
+	(void)state;
+	int fds[2], flags, offset = 0;
+	char buffer[8] = "keep";
+
+	assert_int_equal(pipe(fds), 0);
+	flags = fcntl(fds[0], F_GETFL);
+	assert_true(flags >= 0);
+	assert_int_equal(swupdate_file_setnonblock(fds[0], true), 0);
+	assert_int_equal(fcntl(fds[0], F_GETFL), flags | O_NONBLOCK);
+	assert_int_equal(read_lines_notify(fds[0], buffer, sizeof(buffer), &offset, TRACELEVEL), -EAGAIN);
+	assert_int_equal(offset, 0);
+	assert_string_equal(buffer, "keep");
+	assert_int_equal(swupdate_file_setnonblock(fds[0], false), 0);
+	assert_int_equal(fcntl(fds[0], F_GETFL), flags);
+	assert_int_equal(swupdate_file_setnonblock(-1, true), -EFAULT);
+	assert_int_equal(read_lines_notify(-1, buffer, sizeof(buffer), &offset, TRACELEVEL), -EBADF);
+	assert_int_equal(offset, 0);
+	assert_string_equal(buffer, "keep");
+	close(fds[0]);
+	close(fds[1]);
+}
 
 static void test_util_read_lines_eof_after_wouldblock(void **state)
 {
@@ -1168,6 +1242,54 @@ static void test_util_read_lines_eof_after_wouldblock(void **state)
 	assert_int_equal(offset, 0);
 	assert_string_equal(buffer, "keep");
 	close(fds[0]);
+}
+
+static void test_util_read_lines_invalid_bounds(void **state)
+{
+	(void)state;
+	const int invalid_offsets[] = { -1, 7, 8, INT_MAX };
+	int fds[2], offset = 0;
+	char buffer[8] = "keep";
+
+	assert_int_equal(pipe(fds), 0);
+	assert_int_equal(swupdate_file_setnonblock(fds[0], true), 0);
+	assert_int_equal(read_lines_notify(fds[0], buffer, 0, &offset, TRACELEVEL), -EINVAL);
+	assert_int_equal(read_lines_notify(fds[0], buffer, 1, &offset, TRACELEVEL), -EINVAL);
+	assert_int_equal(read_lines_notify(fds[0], buffer, -1, &offset, TRACELEVEL), -EINVAL);
+	assert_int_equal(read_lines_notify(fds[0], NULL, sizeof(buffer), &offset, TRACELEVEL), -EINVAL);
+	assert_int_equal(read_lines_notify(fds[0], buffer, sizeof(buffer), NULL, TRACELEVEL), -EINVAL);
+	for (size_t i = 0; i < ARRAY_SIZE(invalid_offsets); i++) {
+		offset = invalid_offsets[i];
+		assert_int_equal(read_lines_notify(fds[0], buffer, sizeof(buffer), &offset, TRACELEVEL), -EINVAL);
+		assert_int_equal(offset, invalid_offsets[i]);
+		assert_string_equal(buffer, "keep");
+	}
+	offset = 0;
+	assert_int_equal(write(fds[1], "a\n", 2), 2);
+	assert_int_equal(read_lines_notify(fds[0], buffer, sizeof(buffer), &offset, TRACELEVEL), 2);
+	close(fds[0]);
+	close(fds[1]);
+}
+
+static void test_util_read_lines_allocation_failure(void **state)
+{
+	(void)state;
+	int fds[2], offset = 0, ret;
+	char buffer[16] = { 0 };
+
+	assert_int_equal(pipe(fds), 0);
+	assert_int_equal(write(fds[1], "pending", 7), 7);
+	failed_allocation = ALLOC_STRDUP;
+	allocation_calls = 0;
+	fail_allocation_at = 2;
+	ret = read_lines_notify(fds[0], buffer, sizeof(buffer), &offset, TRACELEVEL);
+	failed_allocation = ALLOC_NONE;
+	assert_int_equal(ret, -ENOMEM);
+	assert_int_equal(offset, 0);
+	assert_int_equal(write(fds[1], "ok\n", 3), 3);
+	assert_int_equal(read_lines_notify(fds[0], buffer, sizeof(buffer), &offset, TRACELEVEL), 3);
+	close(fds[0]);
+	close(fds[1]);
 }
 
 int main(void)
@@ -1207,7 +1329,12 @@ int main(void)
 	    cmocka_unit_test(test_util_output_file_follows_symlinks),
 	    cmocka_unit_test(test_util_directory_creation_and_removal),
 	    cmocka_unit_test(test_util_mkpath_existing_file_and_parent_error),
+	    cmocka_unit_test(test_util_read_lines_fragmented_and_binary),
+	    cmocka_unit_test(test_util_read_lines_full_buffer),
+	    cmocka_unit_test(test_util_nonblocking_and_read_line_errors),
 	    cmocka_unit_test(test_util_read_lines_eof_after_wouldblock),
+	    cmocka_unit_test(test_util_read_lines_invalid_bounds),
+	    cmocka_unit_test(test_util_read_lines_allocation_failure),
 	};
 	error_count += cmocka_run_group_tests_name("util", util_tests,
 						   util_setup, util_teardown);
