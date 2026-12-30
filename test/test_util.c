@@ -1,28 +1,372 @@
 // SPDX-FileCopyrightText: 2022 Kyle Russell <bkylerussell@gmail.com>
+// SPDX-FileCopyrightText: 2026 Michael Glembotzki <Michael.Glembotzki@iris-sensing.com>
 //
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <errno.h>
+#include <ftw.h>
+#include <limits.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#if defined(__FreeBSD__)
+#include <sys/mount.h>
+#else
+#include <sys/statvfs.h>
+#endif
 #include <unistd.h>
 #include <setjmp.h>
 #include <cmocka.h>
+#include "swupdate_image.h"
 #include "swupdate_status.h"
 #include "util.h"
+
+#if defined(__FreeBSD__)
+typedef struct statfs space_stat;
+#else
+typedef struct statvfs space_stat;
+#endif
+
+static char tmpdir[] = "/tmp/swupdate-test-util-XXXXXX";
+
+/* Inject short reads and errors only at the POSIX read boundary. */
+enum read_behavior { READ_NORMAL, READ_SHORT, READ_EOF, READ_ERROR, READ_EINTR_ONCE };
+static enum read_behavior read_behavior;
+static unsigned int read_injections, stat_injections;
+static bool clobber_close_errno;
+static bool stat_size_enabled;
+static off_t supplied_file_size;
+static int supplied_stat_error;
+static const char *denied_directory;
+enum allocation_type { ALLOC_NONE, ALLOC_MALLOC, ALLOC_CALLOC, ALLOC_STRDUP };
+static enum allocation_type failed_allocation;
+static unsigned int allocation_calls, fail_allocation_at;
+static bool track_allocations;
+static void *allocations[64];
+static unsigned int allocation_live;
+static bool parallel_split;
+#define SPLIT_TIMEOUT_SECONDS 5
+struct split_barrier {
+	pthread_mutex_t lock;
+	pthread_cond_t ready;
+	unsigned int arrived;
+	bool failed;
+};
+static struct split_barrier split_tokens_ready = {
+	.lock = PTHREAD_MUTEX_INITIALIZER, .ready = PTHREAD_COND_INITIALIZER,
+};
+static struct split_barrier split_sources_done = {
+	.lock = PTHREAD_MUTEX_INITIALIZER, .ready = PTHREAD_COND_INITIALIZER,
+};
+
+/* A missed wrapper must fail the test instead of leaving a thread blocked. */
+static void split_barrier_wait(struct split_barrier *barrier)
+{
+	struct timespec deadline;
+
+	clock_gettime(CLOCK_REALTIME, &deadline);
+	deadline.tv_sec += SPLIT_TIMEOUT_SECONDS;
+	pthread_mutex_lock(&barrier->lock);
+	barrier->arrived++;
+	pthread_cond_broadcast(&barrier->ready);
+	while (barrier->arrived < 2 && !barrier->failed) {
+		if (pthread_cond_timedwait(&barrier->ready, &barrier->lock, &deadline)) {
+			barrier->failed = true;
+			pthread_cond_broadcast(&barrier->ready);
+		}
+	}
+	pthread_mutex_unlock(&barrier->lock);
+}
+
+static void *split_sources[2];
+static int space_fd = -1;
+static unsigned long space_blocks = 2;
+static unsigned long available_blocks = 2;
+static unsigned long space_block_size = 4096;
+static uid_t supplied_euid = (uid_t)-1;
+static unsigned int space_queries;
+
+ssize_t __real_read(int fd, void *buf, size_t count);
+ssize_t __wrap_read(int fd, void *buf, size_t count);
+
+ssize_t __wrap_read(int fd, void *buf, size_t count)
+{
+	if (read_behavior != READ_NORMAL)
+		read_injections++;
+	if (read_behavior == READ_EINTR_ONCE) {
+		read_behavior = READ_NORMAL;
+		errno = EINTR;
+		return -1;
+	}
+	if (read_behavior == READ_ERROR) {
+		errno = EIO;
+		return -1;
+	}
+	if (read_behavior == READ_EOF)
+		return 0;
+	if (read_behavior == READ_SHORT && count > 3)
+		count = 3;
+	return __real_read(fd, buf, count);
+}
+
+#if defined(__GLIBC__)
+ssize_t __real___read_chk(int fd, void *buf, size_t count, size_t buflen);
+ssize_t __wrap___read_chk(int fd, void *buf, size_t count, size_t buflen);
+
+ssize_t __wrap___read_chk(int fd, void *buf, size_t count, size_t buflen)
+{
+	/* Preserve Fortify's bounds failure before applying any fault injection. */
+	if (count > buflen)
+		return __real___read_chk(fd, buf, count, buflen);
+	return __wrap_read(fd, buf, count);
+}
+#endif
+
+int __real_close(int fd);
+int __wrap_close(int fd);
+int __real_fstat(int fd, struct stat *st);
+int __wrap_fstat(int fd, struct stat *st);
+int __real_mkdir(const char *directory, mode_t mode);
+int __wrap_mkdir(const char *directory, mode_t mode);
+uid_t __real_geteuid(void);
+uid_t __wrap_geteuid(void);
+void *__real_malloc(size_t size);
+void *__wrap_malloc(size_t size);
+void *__real_calloc(size_t count, size_t size);
+void *__wrap_calloc(size_t count, size_t size);
+char *__real_strdup(const char *text);
+char *__wrap_strdup(const char *text);
+void __real_free(void *ptr);
+void __wrap_free(void *ptr);
+
+int __wrap_close(int fd)
+{
+	int ret = __real_close(fd);
+
+	if (clobber_close_errno)
+		errno = EBADF;
+	return ret;
+}
+
+int __wrap_fstat(int fd, struct stat *st)
+{
+	int ret;
+
+	if (supplied_stat_error || stat_size_enabled)
+		stat_injections++;
+	if (supplied_stat_error) {
+		errno = supplied_stat_error;
+		return -1;
+	}
+	ret = __real_fstat(fd, st);
+	if (!ret && stat_size_enabled)
+		st->st_size = supplied_file_size;
+	return ret;
+}
+
+#if defined(__GLIBC__) && defined(__USE_LARGEFILE64)
+int __real_fstat64(int fd, struct stat64 *st);
+int __wrap_fstat64(int fd, struct stat64 *st);
+
+int __wrap_fstat64(int fd, struct stat64 *st)
+{
+	int ret;
+
+	if (supplied_stat_error || stat_size_enabled)
+		stat_injections++;
+	if (supplied_stat_error) {
+		errno = supplied_stat_error;
+		return -1;
+	}
+	ret = __real_fstat64(fd, st);
+	if (!ret && stat_size_enabled)
+		st->st_size = supplied_file_size;
+	return ret;
+}
+#endif
+
+int __wrap_mkdir(const char *directory, mode_t mode)
+{
+	if (denied_directory && !strcmp(directory, denied_directory)) {
+		errno = EACCES;
+		return -1;
+	}
+	return __real_mkdir(directory, mode);
+}
+
+uid_t __wrap_geteuid(void)
+{
+	return supplied_euid == (uid_t)-1 ? __real_geteuid() : supplied_euid;
+}
+
+static bool allocation_fails(enum allocation_type type)
+{
+	if (failed_allocation == type && ++allocation_calls == fail_allocation_at) {
+		errno = ENOMEM;
+		return true;
+	}
+	return false;
+}
+
+static void *remember_allocation(void *ptr)
+{
+	if (ptr && track_allocations) {
+		for (size_t i = 0; i < ARRAY_SIZE(allocations); i++) {
+			if (!allocations[i]) {
+				allocations[i] = ptr;
+				allocation_live++;
+				break;
+			}
+		}
+	}
+	return ptr;
+}
+
+void *__wrap_malloc(size_t size)
+{
+	return allocation_fails(ALLOC_MALLOC) ? NULL : remember_allocation(__real_malloc(size));
+}
+
+void *__wrap_calloc(size_t count, size_t size)
+{
+	return allocation_fails(ALLOC_CALLOC) ? NULL : remember_allocation(__real_calloc(count, size));
+}
+
+char *__wrap_strdup(const char *text)
+{
+	char *copy;
+
+	if (allocation_fails(ALLOC_STRDUP))
+		return NULL;
+	copy = remember_allocation(__real_strdup(text));
+	if (copy && parallel_split) {
+		if (!strcmp(text, "left0:left1:left2"))
+			split_sources[0] = copy;
+		else if (!strcmp(text, "right0:right1:right2"))
+			split_sources[1] = copy;
+		/* Interleave the real token copies while keeping both source buffers alive. */
+		if (!strcmp(text, "left0") || !strcmp(text, "right0"))
+			split_barrier_wait(&split_tokens_ready);
+	}
+	return copy;
+}
+
+void __wrap_free(void *ptr)
+{
+	if (parallel_split && ptr && (ptr == split_sources[0] || ptr == split_sources[1]))
+		split_barrier_wait(&split_sources_done);
+	if (ptr && allocation_live) {
+		for (size_t i = 0; i < ARRAY_SIZE(allocations); i++) {
+			if (allocations[i] == ptr) {
+				allocations[i] = NULL;
+				allocation_live--;
+				break;
+			}
+		}
+	}
+	__real_free(ptr);
+}
+
+static bool supplied_space(int fd, space_stat *st)
+{
+	if (space_fd < 0 || fd != space_fd)
+		return false;
+	space_queries++;
+	memset(st, 0, sizeof(*st));
+	st->f_bsize = space_block_size;
+#if !defined(__FreeBSD__)
+	st->f_frsize = 4096;
+#endif
+	st->f_bfree = space_blocks;
+	st->f_bavail = available_blocks < space_blocks ? available_blocks : space_blocks;
+	return true;
+}
+
+#if defined(__FreeBSD__)
+int __real_fstatfs(int fd, struct statfs *st);
+int __wrap_fstatfs(int fd, struct statfs *st);
+
+int __wrap_fstatfs(int fd, struct statfs *st)
+{
+	return supplied_space(fd, st) ? 0 : __real_fstatfs(fd, st);
+}
+#else
+int __real_fstatvfs(int fd, struct statvfs *st);
+int __wrap_fstatvfs(int fd, struct statvfs *st);
+
+int __wrap_fstatvfs(int fd, struct statvfs *st)
+{
+	return supplied_space(fd, st) ? 0 : __real_fstatvfs(fd, st);
+}
+
+#if defined(__GLIBC__) && defined(__USE_LARGEFILE64)
+int __real_fstatvfs64(int fd, struct statvfs64 *st);
+int __wrap_fstatvfs64(int fd, struct statvfs64 *st);
+
+int __wrap_fstatvfs64(int fd, struct statvfs64 *st)
+{
+	space_stat supplied;
+
+	if (!supplied_space(fd, &supplied))
+		return __real_fstatvfs64(fd, st);
+	memset(st, 0, sizeof(*st));
+	st->f_bsize = supplied.f_bsize;
+	st->f_frsize = supplied.f_frsize;
+	st->f_bfree = supplied.f_bfree;
+	st->f_bavail = supplied.f_bavail;
+	return 0;
+}
+#endif
+#endif
+
+static const char *path(const char *name)
+{
+	static char paths[4][512];
+	static unsigned int index;
+
+	index = (index + 1) % ARRAY_SIZE(paths);
+	snprintf(paths[index], sizeof(paths[index]), "%s/%s", tmpdir, name);
+	return paths[index];
+}
+
+static int create_file(const char *name, const void *data, size_t size)
+{
+	int fd = open(path(name), O_CREAT | O_TRUNC | O_RDWR, 0600);
+
+	assert_true(fd >= 0);
+	assert_int_equal(write(fd, data, size), size);
+	assert_int_equal(lseek(fd, 0, SEEK_SET), 0);
+	return fd;
+}
 
 static int util_setup(void **state)
 {
 	(void)state;
+	if (!mkdtemp(tmpdir))
+		return -1;
+	if (setenv("TMPDIR", tmpdir, 1))
+		return -1;
 	return 0;
+}
+
+static int remove_fixture(const char *name, const struct stat *st,
+			  int type, struct FTW *walk)
+{
+	(void)st;
+	(void)type;
+	(void)walk;
+	return remove(name);
 }
 
 static int util_teardown(void **state)
 {
 	(void)state;
-	return 0;
+	/* Cmocka still runs group teardown after an assertion aborts a test. */
+	return nftw(tmpdir, remove_fixture, 16, FTW_DEPTH | FTW_PHYS);
 }
 
 static void test_util_snescape_json(void **state)
@@ -237,6 +581,176 @@ static void test_level_unknown(void **state)
 	assert_int_equal(level_to_rfc_5424(9999), 7);
 }
 
+
+
+static void test_util_hex_conversion(void **state)
+{
+	(void)state;
+	unsigned char guarded[] = { 0xa5, 0xa5, 0xa5, 0xa5, 0xa5 };
+	const unsigned char expected[] = { 0xa5, 0x00, 0xab, 0xff, 0xa5 };
+	const char *invalid_lengths[] = { "", "0", "00", "001", "0011223", "00112233" };
+
+	assert_int_equal(ascii_to_bin(guarded + 1, 3, "00aBfF"), 0);
+	assert_memory_equal(guarded, expected, sizeof(expected));
+	for (size_t i = 0; i < ARRAY_SIZE(invalid_lengths); i++) {
+		assert_int_equal(ascii_to_bin(guarded + 1, 3, invalid_lengths[i]), -EINVAL);
+		assert_memory_equal(guarded, expected, sizeof(expected));
+	}
+	/* An omitted value is accepted and leaves the destination unchanged. */
+	assert_int_equal(ascii_to_bin(guarded + 1, 3, NULL), 0);
+	assert_memory_equal(guarded, expected, sizeof(expected));
+}
+
+static void test_util_hash_conversion(void **state)
+{
+	(void)state;
+	const char *text = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+	const unsigned char expected[SHA256_HASH_LENGTH] = {
+		0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+		0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+		0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+		0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+	};
+	unsigned char hash[SHA256_HASH_LENGTH] = { 0 };
+	char output[2 * SHA256_HASH_LENGTH + 2];
+
+	assert_false(IsValidHash(NULL));
+	assert_false(IsValidHash(hash));
+	hash[sizeof(hash) - 1] = 1;
+	assert_true(IsValidHash(hash));
+	assert_int_equal(ascii_to_hash(hash, text), 0);
+	assert_memory_equal(hash, expected, sizeof(hash));
+	memset(output, '!', sizeof(output));
+	hash_to_ascii(expected, output);
+	assert_string_equal(output, text);
+	assert_int_equal(output[sizeof(output) - 1], '!');
+	assert_int_equal(ascii_to_hash(hash, "00"), -EINVAL);
+	assert_memory_equal(hash, expected, sizeof(hash));
+}
+
+static void test_util_hex_validation(void **state)
+{
+	(void)state;
+	const char *invalid[] = { NULL, "", "0x12", "ab gh", "ab:cd", "-12", "12\n", "zz" };
+
+	assert_true(is_hex_str("0123456789abcdefABCDEF"));
+	/* This validates characters; byte-length validation belongs to ascii_to_bin(). */
+	assert_true(is_hex_str("f"));
+	for (size_t i = 0; i < ARRAY_SIZE(invalid); i++)
+		assert_false(is_hex_str(invalid[i]));
+}
+
+static void test_util_compression_names(void **state)
+{
+	(void)state;
+	const struct { const char *name; int type; } cases[] = {
+		{ "zlib", COMPRESSED_ZLIB }, { "xz", COMPRESSED_XZ },
+		{ "zstd", COMPRESSED_ZSTD }, { "lz4", COMPRESSED_LZ4 },
+	};
+	int type;
+
+	for (size_t i = 0; i < ARRAY_SIZE(cases); i++) {
+		type = -1;
+		assert_int_equal(compressed_string_to_type(cases[i].name, &type), 0);
+		assert_int_equal(type, cases[i].type);
+	}
+	type = -1;
+	assert_int_equal(compressed_string_to_type("unsupported", &type), -1);
+	assert_int_equal(type, -1);
+	assert_int_equal(compressed_string_to_type("", &type), -1);
+}
+
+static void test_util_hardware_revision_match(void **state)
+{
+	(void)state;
+	assert_int_equal(hwid_match("board-1.0", "board-1.0"), 0);
+	assert_int_not_equal(hwid_match("board-1.0", "board-1.1"), 0);
+	assert_int_equal(hwid_match("#RE:^board-[12]\\.[0-9]+$", "board-2.17"), 0);
+	assert_int_not_equal(hwid_match("#RE:^board-[12]\\.[0-9]+$", "board-3.1"), 0);
+	assert_int_not_equal(hwid_match("#RE:^board-[12]\\.[0-9]+$", "prefix-board-1.0"), 0);
+	assert_int_not_equal(hwid_match("#RE:[", "board-1.0"), 0);
+}
+
+
+struct split_thread {
+	const char *input;
+	char **parts;
+};
+
+static void test_util_output_file_and_same_file(void **state)
+{
+	(void)state;
+	struct stat st;
+	int original = create_file("output", "old contents", 12);
+	int output = openfileoutput(path("output"));
+	int other = create_file("other", "", 0);
+	int hardlink_fd;
+
+	assert_true(output >= 0);
+	assert_int_equal(fstat(original, &st), 0);
+	assert_int_equal(st.st_size, 0);
+	assert_true(check_same_file(original, output));
+	assert_false(check_same_file(original, other));
+	assert_false(check_same_file(-1, output));
+	assert_false(check_same_file(original, -1));
+	assert_int_equal(link(path("output"), path("hardlink")), 0);
+	hardlink_fd = open(path("hardlink"), O_RDONLY);
+	assert_true(hardlink_fd >= 0);
+	assert_true(check_same_file(original, hardlink_fd));
+	close(hardlink_fd);
+	close(original);
+	close(output);
+	close(other);
+	unlink(path("output"));
+	unlink(path("other"));
+	unlink(path("hardlink"));
+	output = openfileoutput(path("new-output"));
+	assert_true(output >= 0);
+	assert_int_equal(fstat(output, &st), 0);
+	assert_int_equal(st.st_mode & 0777, 0600);
+	close(output);
+	unlink(path("new-output"));
+	assert_true(openfileoutput(path("missing/output")) < 0);
+}
+
+static void test_util_output_file_follows_symlinks(void **state)
+{
+	(void)state;
+	struct stat st;
+	char buffer[8];
+	int target = create_file("symlink-target", "old", 3);
+	int untouched = create_file("untouched", "keep", 4);
+	int fd;
+
+	assert_int_equal(symlink(path("symlink-target"), path("output-link")), 0);
+	/* This is the current POSIX-open contract, not protection against symlinks. */
+	fd = openfileoutput(path("output-link"));
+	assert_true(fd >= 0);
+	assert_true(check_same_file(fd, target));
+	assert_int_equal(fstat(target, &st), 0);
+	assert_int_equal(st.st_size, 0);
+	assert_int_equal(read(untouched, buffer, sizeof(buffer)), 4);
+	assert_memory_equal(buffer, "keep", 4);
+	close(fd);
+	close(target);
+	close(untouched);
+	unlink(path("output-link"));
+	unlink(path("symlink-target"));
+	unlink(path("untouched"));
+	assert_int_equal(mkdir(path("real-directory"), 0700), 0);
+	assert_int_equal(symlink(path("real-directory"), path("directory-link")), 0);
+	fd = openfileoutput(path("directory-link/new-file"));
+	assert_true(fd >= 0);
+	close(fd);
+	assert_int_equal(access(path("real-directory/new-file"), F_OK), 0);
+	unlink(path("real-directory/new-file"));
+	unlink(path("directory-link"));
+	rmdir(path("real-directory"));
+}
+
+
+
+
 static void test_util_read_lines_eof_after_wouldblock(void **state)
 {
 	(void)state;
@@ -272,7 +786,14 @@ int main(void)
 	    cmocka_unit_test(test_util_is_filename_valid),
 	    cmocka_unit_test(test_util_substring),
 	    cmocka_unit_test(test_util_compare_versions),
-	    cmocka_unit_test(test_util_read_lines_eof_after_wouldblock)
+	    cmocka_unit_test(test_util_hex_conversion),
+	    cmocka_unit_test(test_util_hash_conversion),
+	    cmocka_unit_test(test_util_hex_validation),
+	    cmocka_unit_test(test_util_compression_names),
+	    cmocka_unit_test(test_util_hardware_revision_match),
+	    cmocka_unit_test(test_util_output_file_and_same_file),
+	    cmocka_unit_test(test_util_output_file_follows_symlinks),
+	    cmocka_unit_test(test_util_read_lines_eof_after_wouldblock),
 	};
 	error_count += cmocka_run_group_tests_name("util", util_tests,
 						   util_setup, util_teardown);
