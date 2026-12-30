@@ -425,6 +425,7 @@ int read_file_into_buf(const char *filename, unsigned char **buffer, size_t *len
 	struct stat st;
 	unsigned char *data = NULL;
 	int fd = -1;
+	int error;
 	ssize_t rd;
 	size_t offset = 0;
 
@@ -433,19 +434,25 @@ int read_file_into_buf(const char *filename, unsigned char **buffer, size_t *len
 
 	fd = open(filename, O_RDONLY);
 	if (fd < 0) {
+		error = errno;
 		ERROR("Failed to open file \"%s\"", filename);
-		return -errno;
+		return -error;
 	}
 
 	if (fstat(fd, &st) < 0) {
+		error = errno;
 		ERROR("Failed to stat file \"%s\"", filename);
 		close(fd);
-		return -errno;
+		return -error;
 	}
 
 	if (st.st_size < 0) {
 		close(fd);
 		return -EIO;
+	}
+	if ((uintmax_t)st.st_size >= SIZE_MAX) {
+		close(fd);
+		return -EOVERFLOW;
 	}
 
 	/* Allocate st.st_size + 1 so the buffer is always null-terminated
@@ -459,10 +466,13 @@ int read_file_into_buf(const char *filename, unsigned char **buffer, size_t *len
 	while (offset < (size_t)st.st_size) {
 		rd = read(fd, data + offset, (size_t)st.st_size - offset);
 		if (rd < 0) {
+			if (errno == EINTR)
+				continue;
+			error = errno;
 			ERROR("Failed to read file \"%s\"", filename);
 			free(data);
 			close(fd);
-			return -errno;
+			return -error;
 		}
 		if (rd == 0) {
 			free(data);

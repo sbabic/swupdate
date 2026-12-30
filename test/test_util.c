@@ -581,8 +581,6 @@ static void test_level_unknown(void **state)
 	assert_int_equal(level_to_rfc_5424(9999), 7);
 }
 
-
-
 static void test_util_hex_conversion(void **state)
 {
 	(void)state;
@@ -660,6 +658,8 @@ static void test_util_compression_names(void **state)
 	assert_int_equal(compressed_string_to_type("", &type), -1);
 }
 
+
+
 static void test_util_hardware_revision_match(void **state)
 {
 	(void)state;
@@ -676,6 +676,156 @@ struct split_thread {
 	const char *input;
 	char **parts;
 };
+
+static void test_util_read_file_binary_and_empty(void **state)
+{
+	(void)state;
+	const unsigned char payload[] = { 'a', 0, 'b', 0xff, '\n' };
+	unsigned char *buffer = NULL;
+	size_t len = 99;
+	int fd = create_file("binary", payload, sizeof(payload));
+
+	close(fd);
+	assert_int_equal(read_file_into_buf(path("binary"), &buffer, &len), 0);
+	assert_int_equal(len, sizeof(payload));
+	assert_memory_equal(buffer, payload, sizeof(payload));
+	assert_int_equal(buffer[len], '\0');
+	free(buffer);
+	unlink(path("binary"));
+	fd = create_file("empty", "", 0);
+	close(fd);
+	assert_int_equal(read_file_into_buf(path("empty"), &buffer, &len), 0);
+	assert_non_null(buffer);
+	assert_int_equal(len, 0);
+	assert_int_equal(buffer[0], '\0');
+	free(buffer);
+	unlink(path("empty"));
+}
+
+static void test_util_read_file_short_reads_and_errors(void **state)
+{
+	(void)state;
+	const char payload[] = "a file delivered in several short reads";
+	unsigned char sentinel = 0xa5, *buffer = &sentinel;
+	size_t len = 99;
+	int ret, fd = create_file("read-errors", payload, sizeof(payload) - 1);
+
+	close(fd);
+	read_injections = 0;
+	read_behavior = READ_SHORT;
+	ret = read_file_into_buf(path("read-errors"), &buffer, &len);
+	read_behavior = READ_NORMAL;
+	assert_true(read_injections > 1);
+	assert_int_equal(ret, 0);
+	assert_int_equal(len, sizeof(payload) - 1);
+	assert_memory_equal(buffer, payload, sizeof(payload));
+	free(buffer);
+	for (enum read_behavior mode = READ_EOF; mode <= READ_ERROR; mode++) {
+		buffer = &sentinel;
+		len = 99;
+		read_injections = 0;
+		read_behavior = mode;
+		ret = read_file_into_buf(path("read-errors"), &buffer, &len);
+		read_behavior = READ_NORMAL;
+		assert_int_equal(read_injections, 1);
+		assert_int_equal(ret, mode == READ_EOF ? -EMSGSIZE : -EIO);
+		assert_ptr_equal(buffer, &sentinel);
+		assert_int_equal(len, 99);
+	}
+	assert_int_equal(read_file_into_buf(path("read-errors"), NULL, &len), -EINVAL);
+	assert_int_equal(read_file_into_buf(path("read-errors"), &buffer, NULL), -EINVAL);
+	assert_int_equal(read_file_into_buf(path("missing"), &buffer, &len), -ENOENT);
+	assert_ptr_equal(buffer, &sentinel);
+	assert_int_equal(len, 99);
+	unlink(path("read-errors"));
+}
+
+static void test_util_read_file_interruption_and_original_errno(void **state)
+{
+	(void)state;
+	const char payload[] = "retry an interrupted read";
+	unsigned char marker, *buffer = &marker;
+	size_t len = 99;
+	int ret, fd = create_file("interrupted", payload, sizeof(payload));
+
+	close(fd);
+	read_injections = 0;
+	read_behavior = READ_EINTR_ONCE;
+	ret = read_file_into_buf(path("interrupted"), &buffer, &len);
+	read_behavior = READ_NORMAL;
+	assert_int_equal(read_injections, 1);
+	assert_int_equal(ret, 0);
+	assert_int_equal(len, sizeof(payload));
+	assert_memory_equal(buffer, payload, sizeof(payload));
+	free(buffer);
+	buffer = &marker;
+	len = 99;
+	read_injections = 0;
+	read_behavior = READ_ERROR;
+	clobber_close_errno = true;
+	ret = read_file_into_buf(path("interrupted"), &buffer, &len);
+	read_behavior = READ_NORMAL;
+	clobber_close_errno = false;
+	assert_int_equal(read_injections, 1);
+	assert_int_equal(ret, -EIO);
+	assert_ptr_equal(buffer, &marker);
+	assert_int_equal(len, 99);
+	stat_injections = 0;
+	supplied_stat_error = EOVERFLOW;
+	clobber_close_errno = true;
+	ret = read_file_into_buf(path("interrupted"), &buffer, &len);
+	supplied_stat_error = 0;
+	clobber_close_errno = false;
+	assert_int_equal(stat_injections, 1);
+	assert_int_equal(ret, -EOVERFLOW);
+	assert_ptr_equal(buffer, &marker);
+	unlink(path("interrupted"));
+}
+
+static void test_util_read_file_large_size_and_no_memory(void **state)
+{
+	(void)state;
+	unsigned char marker, *buffer = &marker;
+	size_t len = 99;
+	int ret, fd = create_file("large-size", "", 0);
+
+	close(fd);
+	/* Simulate a huge stat result without allocating or creating a huge file. */
+	stat_injections = 0;
+	stat_size_enabled = true;
+	supplied_file_size = sizeof(off_t) >= 8 ? INT64_MAX : INT32_MAX;
+	if ((uintmax_t)supplied_file_size >= SIZE_MAX)
+		supplied_file_size = (off_t)(SIZE_MAX - 1);
+	failed_allocation = ALLOC_CALLOC;
+	fail_allocation_at = 1;
+	allocation_calls = 0;
+	ret = read_file_into_buf(path("large-size"), &buffer, &len);
+	failed_allocation = ALLOC_NONE;
+	stat_size_enabled = false;
+	assert_int_equal(stat_injections, 1);
+	assert_int_equal(ret, -ENOMEM);
+	assert_int_equal(allocation_calls, 1);
+	assert_ptr_equal(buffer, &marker);
+	assert_int_equal(len, 99);
+#if SIZE_MAX < INT64_MAX
+	/* This boundary is representable only with size_t narrower than off_t. */
+	if (sizeof(off_t) > sizeof(size_t)) {
+		stat_injections = 0;
+		stat_size_enabled = true;
+		supplied_file_size = (off_t)SIZE_MAX;
+		failed_allocation = ALLOC_CALLOC;
+		allocation_calls = 0;
+		ret = read_file_into_buf(path("large-size"), &buffer, &len);
+		failed_allocation = ALLOC_NONE;
+		stat_size_enabled = false;
+		assert_int_equal(stat_injections, 1);
+		assert_int_equal(ret, -EOVERFLOW);
+		assert_int_equal(allocation_calls, 0);
+		assert_ptr_equal(buffer, &marker);
+	}
+#endif
+	unlink(path("large-size"));
+}
 
 static void test_util_output_file_and_same_file(void **state)
 {
@@ -844,6 +994,10 @@ int main(void)
 	    cmocka_unit_test(test_util_hex_validation),
 	    cmocka_unit_test(test_util_compression_names),
 	    cmocka_unit_test(test_util_hardware_revision_match),
+	    cmocka_unit_test(test_util_read_file_binary_and_empty),
+	    cmocka_unit_test(test_util_read_file_short_reads_and_errors),
+	    cmocka_unit_test(test_util_read_file_interruption_and_original_errno),
+	    cmocka_unit_test(test_util_read_file_large_size_and_no_memory),
 	    cmocka_unit_test(test_util_output_file_and_same_file),
 	    cmocka_unit_test(test_util_output_file_follows_symlinks),
 	    cmocka_unit_test(test_util_directory_creation_and_removal),
