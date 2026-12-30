@@ -703,7 +703,8 @@ void *network_thread (void *data)
 				 * Check for mutex: there is currently no other users, one writer and one reader
 				 * for the list (the handler).
 				 */
-				TRACE("EXTERNAL URL: %s:%s",msg.data.dwl_url.filename, msg.data.dwl_url.url );
+				TRACE("EXTERNAL URL: %s:" URL_FMT, msg.data.dwl_url.filename,
+				      URL_LOG(msg.data.dwl_url.url));
 				msg.type = dict_insert_value(&cfg->external_urls,
 							     msg.data.dwl_url.filename,
 							     msg.data.dwl_url.url) == 0 ? ACK : NACK;

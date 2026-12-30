@@ -397,7 +397,7 @@ static int delta_retrieve_attributes(struct img_type *img, struct hnd_priv *priv
 		}
 		priv->url = dict_get_value(img->urls, zckfile);
 		if (priv->url) {
-			TRACE("ZCK Url set to %s", priv->url);
+			TRACE("ZCK Url set to " URL_FMT, URL_LOG(priv->url));
 		}
 	}
 

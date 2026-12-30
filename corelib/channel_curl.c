@@ -294,14 +294,14 @@ static void channel_log_effective_url(channel_t *this)
 		      LIBCURL_VERSION);
 		return;
 	}
-	TRACE("Channel's effective URL resolved to %s",
-	      channel_curl->effective_url);
+	TRACE("Channel's effective URL resolved to " URL_FMT,
+	      URL_LOG(channel_curl->effective_url));
 }
 
 char *channel_get_redirect_url(channel_t *this)
 {
 	channel_curl_t *channel_curl = this->priv;
-	TRACE("Redirect URL %s", channel_curl->redirect_url);
+	TRACE("Redirect URL " URL_FMT, URL_LOG(channel_curl->redirect_url));
 	return channel_curl->redirect_url;
 }
 
@@ -1186,7 +1186,8 @@ static channel_op_res_t channel_post_method(channel_t *this, void *data, int met
 	}
 
 	if (channel_data->debug) {
-		TRACE("%s to %s: %s", method_desc[method], channel_data->url, channel_data->request_body);
+		TRACE("%s to " URL_FMT ": %s", method_desc[method], URL_LOG(channel_data->url),
+		      channel_data->request_body);
 	}
 
 	CURLcode curlrc = curl_easy_perform(channel_curl->handle);
@@ -1385,8 +1386,8 @@ channel_op_res_t channel_get_file(channel_t *this, void *data)
 		if (channel_enable_download_progress_tracking(channel_curl,
 								channel_data->url,
 								&download_data) == CHANNEL_EINIT) {
-			WARN("Failed to get total download size for URL %s.",
-				channel_data->url);
+			WARN("Failed to get total download size for URL " URL_FMT ".",
+				URL_LOG(channel_data->url));
 	} else
 		INFO("Total download size is %" CURL_FORMAT_CURL_OFF_TU " kB.",
 			download_data.total_download_size / 1024);
@@ -1650,7 +1651,7 @@ channel_op_res_t channel_get(channel_t *this, void *data)
 	}
 
 	if (channel_data->debug) {
-		DEBUG("Trying to GET %s", channel_data->url);
+		DEBUG("Trying to GET " URL_FMT, URL_LOG(channel_data->url));
 	}
 	CURLcode curlrc = curl_easy_perform(channel_curl->handle);
 	if (curlrc != CURLE_OK) {

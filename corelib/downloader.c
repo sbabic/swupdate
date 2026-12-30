@@ -66,7 +66,7 @@ static RECOVERY_STATUS download_from_url(channel_data_t* channel_data)
 		return FAILURE;
 	}
 
-	TRACE("Image download started : %s", channel_data->url);
+	TRACE("Image download started : " URL_FMT, URL_LOG(channel_data->url));
 
 	RECOVERY_STATUS result = SUCCESS;
 	channel_data->source = SOURCE_DOWNLOADER;

@@ -375,6 +375,23 @@ static inline bool is_enabled(const char *s) {
 	return (!strcmp(s, "enabled"));
 }
 
+/*
+ * The query of a URL (from '?') can carry credentials, as the signature of
+ * a presigned download address: a URL is logged only up to it, with
+ * URL_FMT and URL_LOG(url) in place of "%s" and url.
+ */
+#define URL_FMT		"%.*s%s"
+#define URL_LOG(url)	url_log_len(url), (url) ? (url) : "", url_log_mark(url)
+
+static inline int url_log_len(const char *url)
+{
+	return url ? (int)strcspn(url, "?") : 0;
+}
+static inline const char *url_log_mark(const char *url)
+{
+	return url && strchr(url, '?') ? "?..." : "";
+}
+
 const char *get_status_string(unsigned int status);
 const char *get_source_string(unsigned int source);
 int         level_to_rfc_5424(int level);
