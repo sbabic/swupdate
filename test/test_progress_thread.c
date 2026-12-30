@@ -17,9 +17,11 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <json-c/json.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -136,6 +138,122 @@ static void test_progthr_message(void **state)
 	alarm(0);
 	close(client);
 	close(reader);
+}
+
+static void check_failure_errors(const char *const *errors, size_t count,
+				const char *const *expected, size_t expected_count)
+{
+	struct progress_msg msg;
+	struct json_tokener *tok;
+	struct json_object *root, *array;
+	int client;
+
+	client = progress_ipc_connect(false);
+	assert_true(client >= 0);
+	alarm(10);
+	swupdate_progress_init(1);
+	assert_int_equal(progress_ipc_receive(&client, &msg), sizeof(msg));
+	assert_int_equal(msg.status, START);
+
+	for (size_t i = 0; i < count; i++)
+		swupdate_progress_store_err(errors[i]);
+	swupdate_progress_end(FAILURE);
+	assert_int_equal(progress_ipc_receive(&client, &msg), sizeof(msg));
+	alarm(0);
+	close(client);
+
+	assert_int_equal(msg.status, FAILURE);
+	assert_true(msg.infolen < sizeof(msg.info));
+	assert_int_equal(strnlen(msg.info, sizeof(msg.info)), msg.infolen);
+	tok = json_tokener_new();
+	assert_non_null(tok);
+	json_tokener_set_flags(tok, JSON_TOKENER_VALIDATE_UTF8);
+	root = json_tokener_parse_ex(tok, msg.info, msg.infolen + 1);
+	assert_int_equal(json_tokener_get_error(tok), json_tokener_success);
+	json_tokener_free(tok);
+	assert_non_null(root);
+	assert_true(json_object_is_type(root, json_type_object));
+	assert_true(json_object_object_get_ex(root, "errors", &array));
+	assert_true(json_object_is_type(array, json_type_array));
+	assert_int_equal(json_object_array_length(array), expected_count);
+	for (size_t i = 0; i < expected_count; i++) {
+		struct json_object *error = json_object_array_get_idx(array, i);
+
+		assert_true(json_object_is_type(error, json_type_string));
+		assert_string_equal(json_object_get_string(error), expected[i]);
+	}
+	json_object_put(root);
+}
+
+static void test_progthr_failure_no_errors(void **state)
+{
+	(void)state;
+	check_failure_errors(NULL, 0, NULL, 0);
+}
+
+static void test_progthr_failure_escaped_errors(void **state)
+{
+	const char *errors[] = { "", "quote \" and backslash \\",
+		"line\nreturn\rtab\tbackspace\bformfeed\f\001\037", "UTF-8: \xc3\xa4\xe2\x82\xac\xf0\x9f\x98\x80" };
+
+	(void)state;
+	check_failure_errors(errors, ARRAY_SIZE(errors), errors, ARRAY_SIZE(errors));
+}
+
+/* Preserve complete entries, including one that exactly fills the JSON buffer. */
+static void test_progthr_failure_error_boundaries(void **state)
+{
+	char error[PRINFOSIZE];
+	const char *errors[] = { error };
+	size_t max_length = sizeof(error) - sizeof("{ \"errors\": [\"\"]}");
+
+	(void)state;
+	for (size_t len = max_length - 1; len <= max_length + 1; len++) {
+		memset(error, 'a', len);
+		error[len] = '\0';
+		check_failure_errors(errors, 1, errors, len <= max_length ? 1 : 0);
+	}
+}
+
+/* An oversized entry must not prevent a later, smaller error from being sent. */
+static void test_progthr_failure_oversized_error(void **state)
+{
+	char error[2 * PRINFOSIZE];
+	const char *errors[] = { error, "short error" };
+
+	(void)state;
+	memset(error, 'a', sizeof(error) - 1);
+	error[sizeof(error) - 1] = '\0';
+	check_failure_errors(errors, ARRAY_SIZE(errors), &errors[1], 1);
+}
+
+static void test_progthr_failure_errors_exceed_buffer(void **state)
+{
+	char older[1400], newer[1400];
+	const char *errors[] = { older, newer, "last error" };
+	const char *expected[] = { newer, "last error" };
+
+	(void)state;
+	memset(older, 'a', sizeof(older) - 1);
+	older[sizeof(older) - 1] = '\0';
+	memset(newer, 'b', sizeof(newer) - 1);
+	newer[sizeof(newer) - 1] = '\0';
+	check_failure_errors(errors, ARRAY_SIZE(errors), expected, ARRAY_SIZE(expected));
+}
+
+/* Escaping expands these messages beyond the buffer even though the input fits. */
+static void test_progthr_failure_escaped_error_limit(void **state)
+{
+	char error[PRINFOSIZE / 2];
+	const char *errors[] = { error, "short error" };
+	const unsigned char chars[] = { '\"', '\\', '\n', '\001' };
+
+	(void)state;
+	for (size_t i = 0; i < ARRAY_SIZE(chars); i++) {
+		memset(error, chars[i], sizeof(error) - 1);
+		error[sizeof(error) - 1] = '\0';
+		check_failure_errors(errors, ARRAY_SIZE(errors), &errors[1], 1);
+	}
 }
 
 static volatile bool stop_logging;
@@ -261,6 +379,12 @@ int main(void)
 		cmocka_unit_test(test_progthr_drop_while_logging),
 		cmocka_unit_test(test_progthr_client_limit),
 		cmocka_unit_test(test_progthr_socket_mode),
+		cmocka_unit_test(test_progthr_failure_no_errors),
+		cmocka_unit_test(test_progthr_failure_escaped_errors),
+		cmocka_unit_test(test_progthr_failure_error_boundaries),
+		cmocka_unit_test(test_progthr_failure_oversized_error),
+		cmocka_unit_test(test_progthr_failure_errors_exceed_buffer),
+		cmocka_unit_test(test_progthr_failure_escaped_error_limit),
 	};
 	return cmocka_run_group_tests_name("progress_thread", tests, progthr_group_setup,
 					   progthr_group_teardown);
