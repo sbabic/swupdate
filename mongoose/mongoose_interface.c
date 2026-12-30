@@ -61,6 +61,7 @@
 
 #define MG_PORT "8080"
 #define MG_ROOT "."
+#define WS_MAX_SEND_BUFFER (1024U * 1024U)
 
 struct mongoose_options {
 	char *root;
@@ -1049,6 +1050,26 @@ static void websocket_handler(struct mg_connection *nc, void *ev_data)
 	nc->data[0] = 'W'; // Set unique Websocket marker
 }
 
+/* Mongoose's automatic PONG/CLOSE replies do not pass through this helper. */
+static void websocket_send(struct mg_connection *nc, const void *buf, size_t len, int op)
+{
+	size_t header_len = (len < 126 ? 2 : len < 65536 ? 4 : 10) +
+			    (nc->is_client ? 4 : 0);
+
+	if (nc->is_closing)
+		return;
+
+	/* Include the frame header; subtract to avoid overflowing size_t. */
+	if (nc->send.len > WS_MAX_SEND_BUFFER ||
+	    header_len > WS_MAX_SEND_BUFFER - nc->send.len ||
+	    len > WS_MAX_SEND_BUFFER - nc->send.len - header_len) {
+		nc->is_closing = 1;
+		return;
+	}
+
+	mg_ws_send(nc, buf, len, op);
+}
+
 static void ev_handler(struct mg_connection *nc, int ev, void *ev_data)
 {
 	static uint64_t last_io_time = 0;
@@ -1128,7 +1149,7 @@ static void ev_handler(struct mg_connection *nc, int ev, void *ev_data)
 		struct mg_connection *t;
 		for (t = nc->mgr->conns; t != NULL; t = t->next) {
 			if (t->data[0] == 'W') {
-				mg_ws_send(t, data->buf, data->len, WEBSOCKET_OP_TEXT);
+				websocket_send(t, data->buf, data->len, WEBSOCKET_OP_TEXT);
 			}
 		}
 		last_io_time = mg_millis();
@@ -1139,7 +1160,7 @@ static void ev_handler(struct mg_connection *nc, int ev, void *ev_data)
 		if (now < last_io_time + 20000) return;
 		for (t = nc->mgr->conns; t != NULL; t = t->next) {
 			if (t->data[0] == 'W') {
-				mg_ws_send(t, "", 0, WEBSOCKET_OP_PING);
+				websocket_send(t, "", 0, WEBSOCKET_OP_PING);
 			}
 		}
 		last_io_time = now;
