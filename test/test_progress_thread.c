@@ -35,6 +35,7 @@
 #include "util.h"
 
 static char tmpdir[] = "/tmp/swupdate-test-progthr-XXXXXX";
+static int idle_fd_count;
 
 /* the limit of connected clients configured for the tests */
 #define PROGTHR_MAX_CLIENTS	8
@@ -85,17 +86,116 @@ static void test_progthr_closed_client_dropped(void **state)
 
 static volatile bool fail_next_send;
 
-/* send() is wrapped for the whole test, it fails once on request */
+/* Fault injection is confined to the thread emitting the test message. */
+static __thread unsigned int blocked_clients, retry_delays, send_calls;
+static __thread bool partial_progress, recover_send;
+static __thread int blocked_fds[2];
+
+unsigned int __real_sleep(unsigned int seconds);
+unsigned int __wrap_sleep(unsigned int seconds);
+unsigned int __wrap_sleep(unsigned int seconds)
+{
+	if (blocked_clients) {
+		retry_delays += seconds;
+		return 0;
+	}
+	return __real_sleep(seconds);
+}
+
+/* Inject send failures and short writes, delegating normal sends to libc. */
 extern ssize_t __real_send(int sockfd, const void *buf, size_t len, int flags);
 ssize_t __wrap_send(int sockfd, const void *buf, size_t len, int flags);
 ssize_t __wrap_send(int sockfd, const void *buf, size_t len, int flags)
 {
+	if (blocked_clients) {
+		for (unsigned int i = 0; i < blocked_clients; i++) {
+			if (blocked_fds[i] == -1)
+				blocked_fds[i] = sockfd;
+			if (blocked_fds[i] != sockfd)
+				continue;
+			send_calls++;
+			if (recover_send && send_calls > 1)
+				return __real_send(sockfd, buf, send_calls == 2 ? 1 : len, flags);
+			/* Stop even a broken implementation after a finite trace. */
+			if (send_calls > 16) {
+				errno = EIO;
+				return -1;
+			}
+			if (partial_progress && !(send_calls % 2))
+				return __real_send(sockfd, buf, 1, flags);
+			errno = EAGAIN;
+			return -1;
+		}
+	}
 	if (fail_next_send) {
 		fail_next_send = false;
 		errno = EIO;
 		return -1;
 	}
 	return __real_send(sockfd, buf, len, flags);
+}
+
+static void check_delivery_retries(unsigned int blocked, bool partial, bool recover)
+{
+	struct progress_msg msg;
+	struct timespec start;
+	int clients[3];
+
+	/* Stale clients could reorder new entries when the thread removes them. */
+	clock_gettime(CLOCK_MONOTONIC, &start);
+	while (count_open_fds() != idle_fd_count && elapsed_ms(&start) < 5000)
+		usleep(10000);
+	assert_int_equal(count_open_fds(), idle_fd_count);
+	for (unsigned int i = 0; i <= blocked; i++) {
+		clients[i] = progress_ipc_connect(false);
+		assert_true(clients[i] >= 0);
+	}
+	blocked_fds[0] = blocked_fds[1] = -1;
+	retry_delays = send_calls = 0;
+	partial_progress = partial;
+	recover_send = recover;
+	blocked_clients = blocked;
+	swupdate_progress_init(1);
+	blocked_clients = 0;
+
+	alarm(10);
+	assert_int_equal(progress_ipc_receive(&clients[blocked], &msg), sizeof(msg));
+	assert_int_equal(msg.status, START);
+	if (recover) {
+		assert_int_equal(progress_ipc_receive(&clients[0], &msg), sizeof(msg));
+		assert_int_equal(msg.status, START);
+	} else {
+		/* A truncated frame must end at EOF, never merge into the next one. */
+		for (unsigned int i = 0; i < blocked; i++) {
+			ssize_t n;
+			do {
+				n = recv(clients[i], &msg, sizeof(msg), 0);
+			} while (n > 0);
+			assert_int_equal(n, 0);
+		}
+	}
+	alarm(0);
+	for (unsigned int i = 0; i <= blocked; i++)
+		close(clients[i]);
+	assert_int_equal(retry_delays, recover ? 1 : 5);
+}
+
+static void test_progthr_shared_retry_budget(void **state)
+{
+	(void)state;
+	check_delivery_retries(2, false, false);
+}
+
+static void test_progthr_partial_write_retry_budget(void **state)
+{
+	(void)state;
+	check_delivery_retries(1, true, false);
+}
+
+static void test_progthr_retry_and_short_write_recover(void **state)
+{
+	(void)state;
+	check_delivery_retries(1, false, true);
 }
 
 /* a failed ACK is logged as an error without blocking on the progress lock */
@@ -371,6 +471,7 @@ static int progthr_group_setup(void **state)
 
 	start_thread(progress_bar_thread, NULL);
 	wait_threads_ready();
+	idle_fd_count = count_open_fds();
 	return 0;
 }
 
@@ -389,6 +490,9 @@ int main(void)
 		cmocka_unit_test(test_progthr_closed_client_dropped),
 		cmocka_unit_test(test_progthr_ack_failure),
 		cmocka_unit_test(test_progthr_message),
+		cmocka_unit_test(test_progthr_shared_retry_budget),
+		cmocka_unit_test(test_progthr_partial_write_retry_budget),
+		cmocka_unit_test(test_progthr_retry_and_short_write_recover),
 		cmocka_unit_test(test_progthr_drop_while_logging),
 		cmocka_unit_test(test_progthr_client_limit),
 		cmocka_unit_test(test_progthr_socket_mode),

@@ -65,3 +65,9 @@ The single fields have the following meaning:
 As an example for a progress client, ``tools/swupdate-progress.c`` prints the status
 on the console and drives "psplash" to draw a progress bar on a display.
 
+Each progress message shares five one-second retry delays across all
+clients. A client that cannot finish its frame after that is disconnected.
+A stuck client can exhaust the budget and get another backpressured client
+dropped immediately: for example, psplash can disconnect the web server,
+which reconnects but loses intervening events. Delivery is synchronous;
+this bounds retry waits, not total elapsed time.

@@ -187,19 +187,17 @@ static int progress_add_conn(struct swupdate_progress *pprog, int fd, short even
 	return 0;
 }
 
+#define PROGRESS_MAX_RETRY_DELAYS 5
+
 /*
  * This must be called after acquiring the mutex
  * for the progress structure
- * It is assumed that the listeners are reading
- * the events and consume the messages. To avoid deadlocks,
- * SWUpdate will try to send the message without blocking,
- * and if send() returns EWOULDBLOCk, tries some times again
- * with a 1 second delay.
- * This is because SWUpdate could send a lot of events,
- * and listeners cannot be scheduled at time. The delay just
- * slow down the update when happens. If the message cannot be
- * sent after retries, SWUpdate will consider the listener
- * dead and shuts down its socket.
+ * Listeners must consume the events. Nonblocking sends and one-second
+ * retry delays tolerate short bursts while a listener is not scheduled.
+ * At most five retry delays are shared across all listeners for this
+ * message; partial writes do not reset them.
+ * A listener that cannot receive the complete message within this allowance
+ * is disconnected. Other listeners still get a nonblocking send attempt.
  */
 static void send_progress_msg(void)
 {
@@ -208,8 +206,7 @@ static void send_progress_msg(void)
 	void *buf;
 	size_t count;
 	ssize_t n;
-	bool tryagain;
-	const int maxAttempts = 5;
+	unsigned int retries = PROGRESS_MAX_RETRY_DELAYS;
 
 	pprog->msg.apiversion = PROGRESS_API_VERSION;
 	for (client = 1; client < pprog->nconns; client++) {
@@ -220,14 +217,12 @@ static void send_progress_msg(void)
 		errno = 0;
 		pprog->msg.source = get_install_source();
 		while (count > 0) {
-			int attempt = 0;
-			do {
-				n = send(fd, buf, count, MSG_NOSIGNAL | MSG_DONTWAIT);
-				attempt++;
-				tryagain = n <= 0 && (errno == EWOULDBLOCK || errno == EAGAIN);
-				if (tryagain)
-					sleep(1);
-			} while (tryagain && attempt < maxAttempts);
+			n = send(fd, buf, count, MSG_NOSIGNAL | MSG_DONTWAIT);
+			if (n < 0 && (errno == EWOULDBLOCK || errno == EAGAIN) && retries) {
+				retries--;
+				sleep(1);
+				continue;
+			}
 			if (n <= 0) {
 				/* The progress thread is woken up by this and drops it */
 				shutdown(fd, SHUT_RDWR);
