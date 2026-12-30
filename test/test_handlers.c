@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Stefano Babic <stefano.babic@swupdate.org>
+// SPDX-FileCopyrightText: 2026 Michael Glembotzki <Michael.Glembotzki@iris-sensing.com>
 //
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -236,6 +237,31 @@ static void test_handler_rawfile(void **state)
 	unlink(path("newdir/sub/file.out"));
 	rmdir(path("newdir/sub"));
 	rmdir(path("newdir"));
+}
+
+/* Reject invalid metadata before trying to decode or copy any payload. */
+static void test_handler_rawfile_invalid_output_size(void **state)
+{
+	const char *properties[] = { "decrypted-size", "decompressed-size" };
+	const char *invalid[] = { "0", "-1", "bad", "17179869184G" };
+
+	(void)state;
+	for (size_t p = 0; p < ARRAY_SIZE(properties); p++) {
+		for (size_t i = 0; i < ARRAY_SIZE(invalid); i++) {
+			struct img_type *img = new_image("rawfile", NULL, 0);
+			int ret;
+
+			img->size = sizeof(payload);
+			img->is_encrypted = p == 0;
+			img->compressed = p == 1 ? COMPRESSED_ZLIB : COMPRESSED_FALSE;
+			strlcpy(img->path, path("invalid-size.out"), sizeof(img->path));
+			set_prop(img, properties[p], invalid[i]);
+			ret = run_image_handler(img);
+			free_img(img);
+			unlink(path("invalid-size.out"));
+			assert_int_equal(ret, -EINVAL);
+		}
+	}
 }
 
 static void test_handler_rawfile_atomic(void **state)
@@ -756,6 +782,7 @@ int main(void)
 		cmocka_unit_test(test_handler_raw),
 		cmocka_unit_test(test_handler_rawfile),
 		cmocka_unit_test(test_handler_rawfile_atomic),
+		cmocka_unit_test(test_handler_rawfile_invalid_output_size),
 #endif
 		cmocka_unit_test(test_handler_dummy),
 		cmocka_unit_test(test_handler_executor),

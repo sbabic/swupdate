@@ -1149,6 +1149,126 @@ static void test_util_mkpath_existing_file_and_parent_error(void **state)
 	assert_int_equal(access(child, F_OK), -1);
 }
 
+static void test_util_free_space_boundaries(void **state)
+{
+	(void)state;
+	int fd = open(tmpdir, O_RDONLY | O_DIRECTORY);
+
+	assert_true(fd >= 0);
+	space_fd = fd;
+	space_blocks = 2;
+	assert_true(check_free_space(fd, 0, "image"));
+	assert_true(check_free_space(fd, 8191, "image"));
+	assert_true(check_free_space(fd, 8192, "image"));
+	assert_false(check_free_space(fd, 8193, "image"));
+	space_blocks = 0;
+	assert_false(check_free_space(fd, 1, "image"));
+	/* The multiplication of block count and block size must retain 64 bits. */
+	space_blocks = 1048576;
+	available_blocks = space_blocks;
+	assert_true(check_free_space(fd, 4294967296LL, "image"));
+	assert_false(check_free_space(fd, 4294967297LL, "image"));
+	space_fd = -1;
+	available_blocks = 2;
+	/* If the OS cannot report capacity, the documented policy is to skip the check. */
+	assert_true(check_free_space(-1, 8193, "image"));
+	close(fd);
+}
+
+static void test_util_image_free_space(void **state)
+{
+	(void)state;
+	struct img_type img = { .size = 8192 };
+	int fd = open(tmpdir, O_RDONLY | O_DIRECTORY);
+
+	assert_true(fd >= 0);
+	space_fd = fd;
+	space_blocks = 2;
+	assert_true(img_check_free_space(&img, fd));
+	img.size = 8193;
+	errno = 0;
+	assert_false(img_check_free_space(&img, fd));
+	assert_int_equal(errno, ENOSPC);
+	img.size = 64;
+	img.is_encrypted = true;
+	assert_int_equal(dict_set_value(&img.properties, "decrypted-size", "8193"), 0);
+	assert_false(img_check_free_space(&img, fd));
+	assert_int_equal(dict_set_value(&img.properties, "decrypted-size", "8192"), 0);
+	assert_true(img_check_free_space(&img, fd));
+	img.compressed = COMPRESSED_ZLIB;
+	assert_int_equal(dict_set_value(&img.properties, "decompressed-size", "8193"), 0);
+	assert_false(img_check_free_space(&img, fd));
+	dict_drop_db(&img.properties);
+	/* Missing optional size properties fall back to the stored archive size. */
+	assert_true(img_check_free_space(&img, fd));
+	img.size = 0;
+	space_queries = 0;
+	assert_true(img_check_free_space(&img, fd));
+	img.size = -1;
+	assert_false(img_check_free_space(&img, fd));
+	assert_int_equal(space_queries, 0);
+	space_fd = -1;
+	close(fd);
+}
+
+static void test_util_free_space_reserved_blocks_and_units(void **state)
+{
+	(void)state;
+	int fd = open(tmpdir, O_RDONLY | O_DIRECTORY);
+	bool unprivileged, root, exact, too_large;
+
+	assert_true(fd >= 0);
+	space_fd = fd;
+	space_blocks = 3;
+	available_blocks = 1;
+	supplied_euid = 1000;
+	unprivileged = check_free_space(fd, 8192, "image");
+	supplied_euid = 0;
+	root = check_free_space(fd, 8192, "image");
+#if !defined(__FreeBSD__)
+	space_block_size = 8192;
+#endif
+	exact = check_free_space(fd, 12288, "image");
+	too_large = check_free_space(fd, 12289, "image");
+	supplied_euid = (uid_t)-1;
+	space_fd = -1;
+	space_blocks = available_blocks = 2;
+	space_block_size = 4096;
+	close(fd);
+	assert_false(unprivileged);
+	assert_true(root);
+	assert_true(exact);
+	assert_false(too_large);
+}
+
+static void test_util_image_free_space_invalid_properties(void **state)
+{
+	(void)state;
+	const char *invalid[] = { "0", "-1", "bad", "17179869184G" };
+	const char *properties[] = { "decrypted-size", "decompressed-size" };
+	int fd = open(tmpdir, O_RDONLY | O_DIRECTORY);
+
+	assert_true(fd >= 0);
+	space_fd = fd;
+	space_blocks = available_blocks = 2;
+	for (size_t p = 0; p < ARRAY_SIZE(properties); p++) {
+		struct img_type img = { .size = 64, .is_encrypted = p == 0,
+			.compressed = p == 1 ? COMPRESSED_ZLIB : COMPRESSED_FALSE };
+
+		for (size_t i = 0; i < ARRAY_SIZE(invalid); i++) {
+			assert_int_equal(dict_set_value(&img.properties, properties[p], invalid[i]), 0);
+			space_queries = 0;
+			errno = 0;
+			assert_false(img_check_free_space(&img, fd));
+			assert_int_equal(errno, EINVAL);
+			assert_int_equal(space_queries, 0);
+		}
+		dict_drop_db(&img.properties);
+	}
+	space_fd = -1;
+	close(fd);
+}
+
 static void test_util_read_lines_fragmented_and_binary(void **state)
 {
 	(void)state;
@@ -1329,6 +1449,10 @@ int main(void)
 	    cmocka_unit_test(test_util_output_file_follows_symlinks),
 	    cmocka_unit_test(test_util_directory_creation_and_removal),
 	    cmocka_unit_test(test_util_mkpath_existing_file_and_parent_error),
+	    cmocka_unit_test(test_util_free_space_boundaries),
+	    cmocka_unit_test(test_util_free_space_reserved_blocks_and_units),
+	    cmocka_unit_test(test_util_image_free_space),
+	    cmocka_unit_test(test_util_image_free_space_invalid_properties),
 	    cmocka_unit_test(test_util_read_lines_fragmented_and_binary),
 	    cmocka_unit_test(test_util_read_lines_full_buffer),
 	    cmocka_unit_test(test_util_nonblocking_and_read_line_errors),

@@ -1427,11 +1427,8 @@ long long get_output_size(struct img_type *img, bool strict)
 
 bool check_free_space(int fd, long long size, const char *fname)
 {
-	/* This needs OS-specific implementation because linux's statfs
-	 * f_bsize is optimal IO size vs. statvfs f_bsize fs block size,
-	 * and freeBSD is the opposite...
-	 * As everything else is the same down to field names work around
-	 * this by just defining an alias
+	/* Linux statvfs counts blocks in f_frsize units, while FreeBSD
+	 * statfs uses f_bsize. The remaining fields have the same names.
 	 */
 #if defined(__FreeBSD__)
 #define statvfs statfs
@@ -1444,7 +1441,12 @@ bool check_free_space(int fd, long long size, const char *fname)
 		ERROR("Statfs failed on %s, skipping free space check", fname);
 		return true;
 	}
-	free_space = (unsigned long long)statvfs.f_bfree * statvfs.f_bsize;
+	free_space = geteuid() == 0 ? statvfs.f_bfree : statvfs.f_bavail;
+#if defined(__FreeBSD__)
+	free_space *= statvfs.f_bsize;
+#else
+	free_space *= statvfs.f_frsize ? statvfs.f_frsize : statvfs.f_bsize;
+#endif
 
 	if (free_space < size) {
 		ERROR("Not enough free space to extract %s (needed %llu, got %llu)",
@@ -1461,11 +1463,19 @@ bool img_check_free_space(struct img_type *img, int fd)
 
 	size = get_output_size(img, false);
 
-	if (size <= 0)
-		/* Skip check if no size found */
+	if (size < 0) {
+		errno = EINVAL;
+		return false;
+	}
+	if (size == 0)
+		/* An empty image requires no output space. */
 		return true;
 
-	return check_free_space(fd, size, img->fname);
+	if (!check_free_space(fd, size, img->fname)) {
+		errno = ENOSPC;
+		return false;
+	}
+	return true;
 }
 
 bool check_same_file(int fd1, int fd2) {

@@ -201,7 +201,7 @@ static int install_raw_file(struct img_type *img,
 		goto cleanup;
 	}
 	if (!img_check_free_space(img, fdout)) {
-		ret = -ENOSPC;
+		ret = -errno;
 		goto cleanup;
 	}
 
