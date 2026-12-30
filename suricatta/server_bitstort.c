@@ -1064,6 +1064,46 @@ static void handle_ack(json_object *json)
 		suricatta_wakeup();
 }
 
+/*
+ * A message from the server for the log. The addresses of a deployment are
+ * signed and valid on their own until they expire: they are logged without
+ * their query.
+ */
+static void trace_message(json_object *json)
+{
+	json_object *copy = NULL, *artifacts, *url;
+
+	if (json_object_object_get_ex(json, "artifacts", &artifacts) &&
+	    json_object_is_type(artifacts, json_type_array) &&
+	    !json_object_deep_copy(json, &copy, NULL) &&
+	    json_object_object_get_ex(copy, "artifacts", &artifacts)) {
+		for (size_t i = 0; i < json_object_array_length(artifacts); i++) {
+			json_object *item = json_object_array_get_idx(artifacts, i);
+			const char *s;
+			char *shown;
+
+			if (!json_object_object_get_ex(item, "url", &url) ||
+			    !json_object_is_type(url, json_type_string))
+				continue;
+			s = json_object_get_string(url);
+			if (!strchr(s, '?'))
+				continue;
+			if (asprintf(&shown, URL_FMT, URL_LOG(s)) == ENOMEM_ASPRINTF)
+				shown = NULL;
+			json_object_object_add(item, "url",
+					       json_object_new_string(shown ? shown : ""));
+			free(shown);
+		}
+		json = copy;
+	} else if (json_object_object_get_ex(json, "artifacts", &artifacts)) {
+		/* Not copied: nothing of it is logged */
+		TRACE("From server: a message with artifacts");
+		return;
+	}
+	TRACE("From server: %s", json_object_to_json_string_ext(json, JSON_C_TO_STRING_PLAIN));
+	json_object_put(copy);
+}
+
 static void handle_message(const char *text, size_t len)
 {
 	struct json_tokener *tok = json_tokener_new();
@@ -1078,7 +1118,7 @@ static void handle_message(const char *text, size_t len)
 		ERROR("Message from the server is not a JSON object");
 		goto out;
 	}
-	TRACE("From server: %s", json_object_to_json_string_ext(json, JSON_C_TO_STRING_PLAIN));
+	trace_message(json);
 	if (!json_object_object_get_ex(json, "type", &obj) ||
 	    !json_object_is_type(obj, json_type_string))
 		goto out;
