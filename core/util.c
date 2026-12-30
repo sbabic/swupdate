@@ -689,48 +689,49 @@ void set_fwenv_config(const char *fname) {
 
 char** string_split(const char* in, const char d)
 {
-	char** result = 0;
-	size_t count = 0;
-	char* last_delim = 0;
+	char** result;
+	size_t count = 1, idx = 0;
 	char delim[2];
 	delim[0] = d;
 	delim[1] = 0;
 	char *s = strdup(in);
 	char* tmp = s;
+	char *saveptr;
 	if (!s)
 		return NULL;
 
 	/* Count how many elements will be extracted. */
 	while (*tmp) {
-		if (d == *tmp) {
+		if (d == *tmp)
 			count++;
-			last_delim = tmp;
-		}
 		tmp++;
 	}
 
-	/* Add space for trailing token. */
-	count += last_delim < (s + strlen(s) - 1);
-
-	/* Add space for terminating null string so caller
-	   knows where the list of returned strings ends. */
-	count++;
-
-	result = malloc(sizeof(char*) * count);
-
-	if (result) {
-		size_t idx  = 0;
-		char* token = strtok(s, delim);
-
-		while (token) {
-			*(result + idx++) = strdup(token);
-			token = strtok(0, delim);
-		}
-		*(result + idx) = 0;
+	if (count > SIZE_MAX / sizeof(*result) - 1) {
+		free(s);
+		errno = ENOMEM;
+		return NULL;
 	}
-
+	result = malloc(sizeof(*result) * (count + 1));
+	if (!result) {
+		free(s);
+		errno = ENOMEM;
+		return NULL;
+	}
+	result[0] = NULL;
+	char *token = strtok_r(s, delim, &saveptr);
+	while (token) {
+		result[idx] = strdup(token);
+		if (!result[idx]) {
+			free_string_array(result);
+			free(s);
+			errno = ENOMEM;
+			return NULL;
+		}
+		result[++idx] = NULL;
+		token = strtok_r(NULL, delim, &saveptr);
+	}
 	free(s);
-
 	return result;
 }
 

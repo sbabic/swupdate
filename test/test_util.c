@@ -771,11 +771,109 @@ static void test_util_hardware_revision_match(void **state)
 	assert_int_not_equal(hwid_match("#RE:[", "board-1.0"), 0);
 }
 
+static void check_split_allocation_failure(enum allocation_type type, unsigned int fail_at)
+{
+	char **parts;
+	unsigned int leaked;
+	int error;
+	bool returned_parts;
+
+	failed_allocation = type;
+	allocation_calls = 0;
+	fail_allocation_at = fail_at;
+	track_allocations = true;
+	parts = string_split("one:two:three", ':');
+	error = errno;
+	failed_allocation = ALLOC_NONE;
+	returned_parts = parts != NULL;
+	free_string_array(parts);
+	track_allocations = false;
+	leaked = allocation_live;
+	/* Keep a failing regression run isolated from the remaining tests. */
+	for (size_t i = 0; i < ARRAY_SIZE(allocations); i++) {
+		if (allocations[i])
+			__wrap_free(allocations[i]);
+	}
+	assert_false(returned_parts);
+	assert_int_equal(error, ENOMEM);
+	assert_int_equal(leaked, 0);
+}
+
+static void test_util_string_split_allocation_failures(void **state)
+{
+	(void)state;
+	check_split_allocation_failure(ALLOC_MALLOC, 1);
+	for (unsigned int i = 1; i <= 4; i++)
+		check_split_allocation_failure(ALLOC_STRDUP, i);
+}
+
+static void test_util_string_split_empty_and_delimiters(void **state)
+{
+	(void)state;
+	const char *empty[] = { "", ":", ":::" };
+	char **parts;
+
+	for (size_t i = 0; i < ARRAY_SIZE(empty); i++) {
+		parts = string_split(empty[i], ':');
+		assert_non_null(parts);
+		assert_int_equal(count_string_array((const char **)parts), 0);
+		free_string_array(parts);
+	}
+	parts = string_split(":one::two:", ':');
+	assert_non_null(parts);
+	assert_int_equal(count_string_array((const char **)parts), 2);
+	assert_string_equal(parts[0], "one");
+	assert_string_equal(parts[1], "two");
+	free_string_array(parts);
+}
 
 struct split_thread {
 	const char *input;
 	char **parts;
 };
+
+static void *split_in_thread(void *argument)
+{
+	struct split_thread *data = argument;
+
+	data->parts = string_split(data->input, ':');
+	return NULL;
+}
+
+static void test_util_string_split_concurrent(void **state)
+{
+	(void)state;
+	struct split_thread data[] = {
+		{ .input = "left0:left1:left2" }, { .input = "right0:right1:right2" },
+	};
+	pthread_t threads[2];
+	bool correct[2];
+	const char *expected[][3] = { { "left0", "left1", "left2" }, { "right0", "right1", "right2" } };
+
+	split_tokens_ready.arrived = split_sources_done.arrived = 0;
+	split_tokens_ready.failed = split_sources_done.failed = false;
+	split_sources[0] = split_sources[1] = NULL;
+	parallel_split = true;
+	for (size_t i = 0; i < ARRAY_SIZE(threads); i++)
+		assert_int_equal(pthread_create(&threads[i], NULL, split_in_thread, &data[i]), 0);
+	for (size_t i = 0; i < ARRAY_SIZE(threads); i++)
+		assert_int_equal(pthread_join(threads[i], NULL), 0);
+	parallel_split = false;
+
+	for (size_t i = 0; i < ARRAY_SIZE(data); i++) {
+		correct[i] = data[i].parts && count_string_array((const char **)data[i].parts) == 3;
+		for (size_t j = 0; correct[i] && j < 3; j++)
+			correct[i] = !strcmp(data[i].parts[j], expected[i][j]);
+		free_string_array(data[i].parts);
+	}
+	assert_false(split_tokens_ready.failed || split_sources_done.failed);
+	assert_int_equal(split_tokens_ready.arrived, 2);
+	assert_int_equal(split_sources_done.arrived, 2);
+	assert_non_null(split_sources[0]);
+	assert_non_null(split_sources[1]);
+	assert_true(correct[0]);
+	assert_true(correct[1]);
+}
 
 static void test_util_read_file_binary_and_empty(void **state)
 {
@@ -1098,6 +1196,9 @@ int main(void)
 	    cmocka_unit_test(test_util_size_conversion_boundaries),
 	    cmocka_unit_test(test_util_size_unit_overflow),
 	    cmocka_unit_test(test_util_hardware_revision_match),
+	    cmocka_unit_test(test_util_string_split_allocation_failures),
+	    cmocka_unit_test(test_util_string_split_empty_and_delimiters),
+	    cmocka_unit_test(test_util_string_split_concurrent),
 	    cmocka_unit_test(test_util_read_file_binary_and_empty),
 	    cmocka_unit_test(test_util_read_file_short_reads_and_errors),
 	    cmocka_unit_test(test_util_read_file_interruption_and_original_errno),
