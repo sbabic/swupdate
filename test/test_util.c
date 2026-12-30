@@ -581,6 +581,57 @@ static void test_level_unknown(void **state)
 	assert_int_equal(level_to_rfc_5424(9999), 7);
 }
 
+static void test_util_output_size(void **state)
+{
+	(void)state;
+	struct img_type img = { 0 };
+	const enum compression_type compression[] = {
+		COMPRESSED_ZLIB, COMPRESSED_XZ, COMPRESSED_ZSTD, COMPRESSED_LZ4,
+	};
+
+	assert_int_equal(get_output_size(&img, true), 0);
+	img.size = 4294967313LL;
+	assert_int_equal(get_output_size(&img, false), 4294967313LL);
+	assert_int_equal(get_output_size(&img, true), 4294967313LL);
+
+	img.is_encrypted = true;
+	assert_int_equal(get_output_size(&img, false), 4294967313LL);
+	assert_int_equal(get_output_size(&img, true), -ENOENT);
+	assert_int_equal(dict_set_value(&img.properties, "decrypted-size", "2KiB"), 0);
+	assert_int_equal(get_output_size(&img, true), 2048);
+
+	/* With compression and encryption the required output is decompressed data. */
+	for (size_t i = 0; i < ARRAY_SIZE(compression); i++) {
+		img.compressed = compression[i];
+		assert_int_equal(get_output_size(&img, false), 4294967313LL);
+		assert_int_equal(get_output_size(&img, true), -ENOENT);
+	}
+	assert_int_equal(dict_set_value(&img.properties, "decompressed-size", "0x1000"), 0);
+	assert_int_equal(get_output_size(&img, true), 4096);
+	img.is_encrypted = false;
+	assert_int_equal(get_output_size(&img, true), 4096);
+	dict_drop_db(&img.properties);
+}
+
+static void test_util_output_size_invalid_properties(void **state)
+{
+	(void)state;
+	const char *invalid[] = { "", "0", "-1", "unknown", "12XB", "18446744073709551616" };
+	const char *properties[] = { "decrypted-size", "decompressed-size" };
+
+	for (size_t p = 0; p < ARRAY_SIZE(properties); p++) {
+		struct img_type img = { .size = 123, .is_encrypted = p == 0,
+			.compressed = p == 1 ? COMPRESSED_ZLIB : COMPRESSED_FALSE };
+
+		for (size_t i = 0; i < ARRAY_SIZE(invalid); i++) {
+			assert_int_equal(dict_set_value(&img.properties, properties[p], invalid[i]), 0);
+			assert_true(get_output_size(&img, true) < 0);
+			assert_true(get_output_size(&img, false) < 0);
+		}
+		dict_drop_db(&img.properties);
+	}
+}
+
 static void test_util_hex_conversion(void **state)
 {
 	(void)state;
@@ -658,7 +709,56 @@ static void test_util_compression_names(void **state)
 	assert_int_equal(compressed_string_to_type("", &type), -1);
 }
 
+static void test_util_size_conversion_boundaries(void **state)
+{
+	(void)state;
+	const struct { const char *text; unsigned long long value; } valid[] = {
+		{ "0", 0 }, { "1K", 1024 }, { "2KiB", 2048 },
+		{ "3m", 3145728 }, { "4G", 4294967296ULL }, { "0x1000", 4096 },
+		{ "18446744073709551615", ULLONG_MAX },
+	};
+	const struct { const char *text; int error; } invalid[] = {
+		{ "unknown", ERANGE }, { "18446744073709551616", ERANGE }, { "12XB", EINVAL },
+	};
+	char *end;
 
+	for (size_t i = 0; i < ARRAY_SIZE(valid); i++) {
+		errno = EIO;
+		assert_int_equal(ustrtoull(valid[i].text, &end, 0), valid[i].value);
+		assert_int_equal(errno, 0);
+		assert_string_equal(end, "");
+	}
+	for (size_t i = 0; i < ARRAY_SIZE(invalid); i++) {
+		assert_int_equal(ustrtoull(invalid[i].text, NULL, 0), 0);
+		assert_int_equal(errno, invalid[i].error);
+	}
+}
+
+static void test_util_size_unit_overflow(void **state)
+{
+	(void)state;
+	const struct { const char *text; unsigned long long value; } limits[] = {
+		{ "18014398509481983K", 18446744073709550592ULL },
+		{ "17592186044415M", 18446744073708503040ULL },
+		{ "17179869183G", 18446744072635809792ULL },
+	};
+	const char *overflow[] = {
+		"18014398509481984K", "18014398509481985KiB",
+		"17592186044416M", "17179869184G",
+	};
+	char *end;
+
+	for (size_t i = 0; i < ARRAY_SIZE(limits); i++) {
+		assert_int_equal(ustrtoull(limits[i].text, &end, 0), limits[i].value);
+		assert_int_equal(errno, 0);
+		assert_string_equal(end, "");
+	}
+	for (size_t i = 0; i < ARRAY_SIZE(overflow); i++) {
+		assert_int_equal(ustrtoull(overflow[i], &end, 0), 0);
+		assert_int_equal(errno, ERANGE);
+		assert_string_equal(end, "");
+	}
+}
 
 static void test_util_hardware_revision_match(void **state)
 {
@@ -989,10 +1089,14 @@ int main(void)
 	    cmocka_unit_test(test_util_is_filename_valid),
 	    cmocka_unit_test(test_util_substring),
 	    cmocka_unit_test(test_util_compare_versions),
+	    cmocka_unit_test(test_util_output_size),
+	    cmocka_unit_test(test_util_output_size_invalid_properties),
 	    cmocka_unit_test(test_util_hex_conversion),
 	    cmocka_unit_test(test_util_hash_conversion),
 	    cmocka_unit_test(test_util_hex_validation),
 	    cmocka_unit_test(test_util_compression_names),
+	    cmocka_unit_test(test_util_size_conversion_boundaries),
+	    cmocka_unit_test(test_util_size_unit_overflow),
 	    cmocka_unit_test(test_util_hardware_revision_match),
 	    cmocka_unit_test(test_util_read_file_binary_and_empty),
 	    cmocka_unit_test(test_util_read_file_short_reads_and_errors),

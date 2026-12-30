@@ -786,6 +786,7 @@ unsigned long long ustrtoull(const char *cp, char **endptr, unsigned int base)
 {
 	errno = 0;
 	char *endp = NULL;
+	unsigned long long multiplier = 1;
 
 	if (strnlen(cp, MAX_SEEK_STRING_SIZE) == 0) {
 		return 0;
@@ -802,15 +803,15 @@ unsigned long long ustrtoull(const char *cp, char **endptr, unsigned int base)
 	switch (*endp) {
 	case 'G':
 	case 'g':
-		result *= 1024;
+		multiplier *= 1024;
 		/* fall through */
 	case 'M':
 	case 'm':
-		result *= 1024;
+		multiplier *= 1024;
 		/* fall through */
 	case 'K':
 	case 'k':
-		result *= 1024;
+		multiplier *= 1024;
 		if (endp[1] == 'i') {
 			if (endp[2] == 'B')
 				endp += 3;
@@ -825,6 +826,12 @@ unsigned long long ustrtoull(const char *cp, char **endptr, unsigned int base)
 		errno = EINVAL;
 		result = 0;
 		goto out;
+	}
+	if (result > ULLONG_MAX / multiplier) {
+		errno = ERANGE;
+		result = 0;
+	} else {
+		result *= multiplier;
 	}
 
 out:
