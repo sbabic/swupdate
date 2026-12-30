@@ -1,0 +1,28 @@
+{#
+  SPDX-FileCopyrightText: 2026 Stefano Babic <stefano.babic@swupdate.org>
+  SPDX-License-Identifier: GPL-2.0-only
+
+  Since 3.0, sphinx_rtd_theme shows the version only in a version
+  selector that works on Read the Docs: show it under the project name
+  in the navigation bar again, as older versions of the theme did.
+#}
+{% extends "!layout.html" %}
+
+{%- block extrahead %}
+  {{ super() }}
+  <style>
+    .wy-side-nav-search > div.version {
+      margin-top: -0.4045em;
+      margin-bottom: 0.809em;
+      font-weight: normal;
+      color: rgba(255, 255, 255, 0.3);
+    }
+  </style>
+{%- endblock %}
+
+{%- block sidebartitle %}
+  {%- set _root_doc = root_doc|default(master_doc) %}
+  <a href="{{ pathto(_root_doc) }}" class="icon icon-home">{{ project }}</a>
+  <div class="version">{{ release }}</div>
+  {%- include "searchbox.html" %}
+{%- endblock %}
