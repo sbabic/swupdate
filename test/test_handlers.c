@@ -326,14 +326,16 @@ static void test_handler_executor(void **state)
 
 	/*
 	 * A command that does not read the data: small data fits into the
-	 * pipe, larger data cannot be transferred, but it does not block
+	 * pipe, larger data cannot be transferred, but it does not block.
+	 * The default pipe capacity is 16 pages (1 MiB with 64 KiB pages),
+	 * so the data must be larger than that.
 	 */
 	img = new_image("executor", payload, sizeof(payload));
 	set_prop(img, "cmd", "/bin/sleep");
 	set_prop(img, "parms", "1");
 	assert_int_equal(run_image_handler(img), 0);
 	free_img(img);
-	size_t biglen = 1024 * 1024;
+	size_t biglen = 4 * 1024 * 1024;
 	char *big = calloc(1, biglen);
 	assert_non_null(big);
 	img = new_image("executor", big, biglen);
