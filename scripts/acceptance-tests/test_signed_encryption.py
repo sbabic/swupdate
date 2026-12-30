@@ -22,6 +22,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -423,6 +424,428 @@ class SignedEncryptionTest(unittest.TestCase):
                             {"payload": payload, "direct": True, "compression": compression},
                         ])
                         self.assert_uploaded(session, archive, expected)
+
+    def test_payload_ciphertext_below_16k(self):
+        self.assert_install(BOUNDARY - BLOCK_SIZE - 1)
+
+    def test_payload_below_16k(self):
+        self.assert_install(BOUNDARY - 1)
+
+    def test_payload_exactly_16k(self):
+        self.assert_install(BOUNDARY)
+
+    def test_payload_above_16k(self):
+        self.assert_install(BOUNDARY + 1)
+
+    def test_description_ciphertext_below_16k(self):
+        self.assert_install(257, BOUNDARY - BLOCK_SIZE - 1)
+
+    def test_description_below_16k(self):
+        self.assert_install(257, BOUNDARY - 1)
+
+    def test_description_exactly_16k(self):
+        self.assert_install(257, BOUNDARY)
+
+    def test_description_above_16k(self):
+        self.assert_install(257, BOUNDARY + 1)
+
+    def test_encrypted_payload_without_encrypted_flag(self):
+        # No flag means a raw copy; SWUpdate does not autodetect encryption.
+        self.assert_flag_mismatch(payload_encrypted=True, encrypted_flag=None, expect_success=True)
+
+    def test_encrypted_payload_with_encrypted_false(self):
+        self.assert_flag_mismatch(payload_encrypted=True, encrypted_flag=False, expect_success=True)
+
+    def test_plaintext_payload_with_encrypted_true(self):
+        # Fixed payload/key/IV fixtures exercise rejected aligned and unaligned
+        # input without relying on randomized test data.
+        self.assert_flag_mismatch(payload_encrypted=False, encrypted_flag=True, expect_success=False)
+
+    def test_plaintext_payload_without_encrypted_flag(self):
+        self.assert_install(257, payload_encrypted=False, encrypted_flag=None)
+
+    def test_fragmented_upload_without_saving_archive(self):
+        with tempfile.TemporaryDirectory(prefix="swupdate-crypt-") as temporary:
+            root = Path(temporary)
+            archive, expected = self.make_update(root, [{"direct": False}, {"direct": True}])
+            with self.running_server(root) as session:
+                self.assert_uploaded(session, archive, expected, fragmented=True)
+            self.assertFalse((root / "saved.swu").exists())
+
+    def test_signature_rejected_before_destination_is_opened(self):
+        for signature, save_stream in itertools.product(
+            ("missing", "invalid", "mismatched", "untrusted"), (False, True),
+        ):
+            with self.subTest(signature=signature, save_stream=save_stream):
+                with tempfile.TemporaryDirectory(prefix="swupdate-crypt-") as temporary:
+                    root = Path(temporary)
+                    archive, expected = self.make_update(
+                        root, [{"direct": False}, {"direct": True}], signature=signature,
+                    )
+                    for destination in expected:
+                        destination.write_bytes(b"previous firmware")
+                    with self.running_server(root, save_stream=save_stream) as session:
+                        result, log = self.upload_update(session, archive)
+                        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr + log)
+                        self.assertNotIn("Installing file ", log)
+                        for destination in expected:
+                            self.assertEqual(destination.read_bytes(), b"previous firmware")
+                        archive, expected = self.make_update(root)
+                        self.assert_uploaded(session, archive, expected)
+
+    def test_hash_rejection_preserves_atomic_destination_and_recovers(self):
+        for direct, hash_kind in itertools.product((False, True), ("missing", "wrong", "plaintext")):
+            with self.subTest(direct=direct, hash=hash_kind):
+                with tempfile.TemporaryDirectory(prefix="swupdate-crypt-") as temporary:
+                    root = Path(temporary)
+                    payload = b"hash contract test\x00" * 1024
+                    digest = {"missing": None, "wrong": "a5" * 32,
+                              "plaintext": hashlib.sha256(payload).hexdigest()}[hash_kind]
+                    archive, expected = self.make_update(root, [{
+                        "payload": payload, "direct": direct, "atomic": True,
+                        "attributes": {"sha256": digest},
+                    }])
+                    destination = next(iter(expected))
+                    destination.write_bytes(b"previous firmware")
+                    with self.running_server(root) as session:
+                        self.assert_rejected(session, archive)
+                        self.assertEqual(destination.read_bytes(), b"previous firmware")
+                        self.assertFalse(Path(str(destination) + ".tmp").exists())
+                        archive, expected = self.make_update(root, [{"payload": payload, "direct": direct}])
+                        self.assert_uploaded(session, archive, expected)
+
+    def test_invalid_key_files_rejected_at_startup(self):
+        cases = {
+            "absent": None, "empty": "", "only-key": DEFAULT_KEY,
+            "short-key": "0011 " + DEFAULT_IV,
+            "short-iv": DEFAULT_KEY + " 0011",
+            "nonhex-key": "z" + DEFAULT_KEY[1:] + " " + DEFAULT_IV,
+            "nonhex-iv": DEFAULT_KEY + " z" + DEFAULT_IV[1:],
+        }
+        for name, content in cases.items():
+            with self.subTest(keyfile=name):
+                with tempfile.TemporaryDirectory(prefix="swupdate-crypt-") as temporary:
+                    root = Path(temporary)
+                    _, expected = self.make_update(root)
+                    keyfile = root / "invalid.key"
+                    if content is not None:
+                        keyfile.write_text(content)
+                    with self.running_server(root, keyfile=keyfile.name, startup_failure=True) as session:
+                        log = session["log"].read_text(errors="replace")
+                        self.assertIn("valid AES key", log)
+                        self.assertNotIn("Installing file ", log)
+                        for destination in expected:
+                            self.assertFalse(destination.exists())
+
+    def test_missing_and_wrong_default_key_reject_update(self):
+        for key_kind in ("missing", "wrong"):
+            with self.subTest(key=key_kind):
+                with tempfile.TemporaryDirectory(prefix="swupdate-crypt-") as temporary:
+                    root = Path(temporary)
+                    archive, expected = self.make_update(root, [{"atomic": True}])
+                    destination = next(iter(expected))
+                    destination.write_bytes(b"previous firmware")
+                    (root / "wrong.key").write_text(f'{"55" * 32} {DEFAULT_IV}\n')
+                    with self.running_server(root, keyfile=None if key_kind == "missing" else "wrong.key") as session:
+                        self.assert_rejected(session, archive)
+                        self.assertEqual(destination.read_bytes(), b"previous firmware")
+                        self.assertFalse(Path(str(destination) + ".tmp").exists())
+
+    def test_invalid_image_key_and_iv_metadata(self):
+        for direct, attribute, value in itertools.product(
+            (False, True), ("ivt", "aes-key"), ("short", "odd", "nonhex"),
+        ):
+            # Wrong lengths are dropped by the parser, using the default;
+            # correctly sized non-hex values reach and fail decryption setup.
+            length = 32 if attribute == "ivt" else 64
+            text = {"short": "ab", "odd": "a" * (length - 1), "nonhex": "z" * length}[value]
+            with self.subTest(direct=direct, attribute=attribute, value=value):
+                with tempfile.TemporaryDirectory(prefix="swupdate-crypt-") as temporary:
+                    root = Path(temporary)
+                    archive, expected = self.make_update(root, [{
+                        "direct": direct, "atomic": True, "attributes": {attribute: text},
+                    }])
+                    destination = next(iter(expected))
+                    with self.running_server(root) as session:
+                        if value == "nonhex":
+                            destination.write_bytes(b"previous firmware")
+                            self.assert_rejected(session, archive, message="Invalid image")
+                            self.assertEqual(destination.read_bytes(), b"previous firmware")
+                            self.assertFalse(Path(str(destination) + ".tmp").exists())
+                        else:
+                            log = self.assert_uploaded(session, archive, expected)
+                            self.assertIn(f"Invalid {attribute} length", log)
+
+    def test_truncated_uploads_rejected_and_server_recovers(self):
+        for direct, save_stream in itertools.product((False, True), (False, True)):
+            for entry in ("header", "sw-description", "sw-description.sig", "payload-0.enc"):
+                with self.subTest(direct=direct, save_stream=save_stream, entry=entry):
+                    with tempfile.TemporaryDirectory(prefix="swupdate-crypt-") as temporary:
+                        root = Path(temporary)
+                        archive, expected = self.make_update(root, [{"direct": direct, "atomic": True}])
+                        entries = self.archive_entries(archive)
+                        cutoff = 50 if entry == "header" else entries[entry][0] + entries[entry][1] // 2
+                        truncated = root / "truncated.swu"
+                        truncated.write_bytes(archive.read_bytes()[:cutoff])
+                        destination = next(iter(expected))
+                        destination.write_bytes(b"previous firmware")
+                        with self.running_server(root, save_stream=save_stream) as session:
+                            self.assert_rejected(session, truncated)
+                            self.assertEqual(destination.read_bytes(), b"previous firmware")
+                            self.assertFalse(Path(str(destination) + ".tmp").exists())
+                            self.assert_uploaded(session, archive, expected)
+
+    def test_disconnected_upload_cleans_up_and_recovers(self):
+        with tempfile.TemporaryDirectory(prefix="swupdate-crypt-") as temporary:
+            root = Path(temporary)
+            archive, expected = self.make_update(root, [{"atomic": True}])
+            destination = next(iter(expected))
+            destination.write_bytes(b"previous firmware")
+            start, _ = self.archive_entries(archive)["payload-0.enc"]
+            with self.running_server(root) as session:
+                log_start = session["log"].stat().st_size
+                with (root / "aborted-client.log").open("wb") as output, subprocess.Popen(
+                    [CLIENT, "-"], env=session["env"], stdin=subprocess.PIPE,
+                    stdout=output, stderr=subprocess.STDOUT,
+                ) as client:
+                    try:
+                        client.stdin.write(archive.read_bytes()[:start + 1024])
+                        client.stdin.flush()
+                        self.wait_for_log(session, "Installing file payload-0.enc", log_start)
+                    finally:
+                        client.kill()
+                        client.wait(timeout=5)
+                log = self.wait_for_log(session, "Waiting for requests...", log_start)
+                self.assertIn("Error copying extracted file", log)
+                self.assertEqual(destination.read_bytes(), b"previous firmware")
+                self.assertFalse(Path(str(destination) + ".tmp").exists())
+                self.assert_uploaded(session, archive, expected)
+
+    def test_mixed_image_keys_ivs_and_plaintext(self):
+        key128, key192 = "a1" * 16, "b2" * 24
+        iv128, iv192 = "c3" * 16, "d4" * 16
+        specs = [
+            {"payload": b"AES-128 image\x00" * 1400, "direct": False, "key": key128, "iv": iv128,
+             "attributes": {"aes-key": key128, "ivt": iv128}},
+            {"payload": b"plaintext image\xff" * 1100, "encrypted": False},
+            {"payload": b"AES-192 image\x01" * 1200, "key": key192, "iv": iv192,
+             "attributes": {"aes-key": key192, "ivt": iv192}},
+            {"payload": b"default AES-256 image\x02" * 1300, "direct": False},
+        ]
+        with tempfile.TemporaryDirectory(prefix="swupdate-crypt-") as temporary:
+            root = Path(temporary)
+            archive, expected = self.make_update(root, specs)
+            with self.running_server(root) as session:
+                self.assert_uploaded(session, archive, expected)
+                # Reverse order in the next request to catch retained key/IV state.
+                archive, expected = self.make_update(root, list(reversed(specs)))
+                self.assert_uploaded(session, archive, expected)
+
+    @unittest.skipUnless(GZIP, "build without gzip support (pass --gzip when enabled)")
+    def test_gzip_encrypted_installation(self):
+        self.assert_compressed_encrypted("zlib")
+
+    @unittest.skipUnless(ZSTD, "build without zstd support (pass --zstd when enabled)")
+    def test_zstd_encrypted_installation(self):
+        self.assert_compressed_encrypted("zstd")
+
+    def test_dry_run_and_failure_then_real_install(self):
+        for direct in (False, True):
+            with self.subTest(direct=direct):
+                with tempfile.TemporaryDirectory(prefix="swupdate-crypt-") as temporary:
+                    root = Path(temporary)
+                    archive, expected = self.make_update(root, [{"direct": direct, "atomic": True}])
+                    destination = next(iter(expected))
+                    destination.write_bytes(b"previous firmware")
+                    with self.running_server(root) as session:
+                        result, log = self.upload_update(session, archive, dry_run=True)
+                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr + log)
+                        self.assertEqual(destination.read_bytes(), b"previous firmware")
+                        self.assertFalse(Path(str(destination) + ".tmp").exists())
+                        archive, _ = self.make_update(root, [{
+                            "direct": direct, "atomic": True, "attributes": {"sha256": "a5" * 32},
+                        }])
+                        result, log = self.upload_update(session, archive, dry_run=True)
+                        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr + log)
+                        self.assertEqual(destination.read_bytes(), b"previous firmware")
+                        archive, expected = self.make_update(root, [{"direct": direct, "atomic": True}])
+                        self.assert_uploaded(session, archive, expected)
+
+    def test_server_dry_run_preserves_destinations(self):
+        with tempfile.TemporaryDirectory(prefix="swupdate-crypt-") as temporary:
+            root = Path(temporary)
+            archive, expected = self.make_update(root, [{"direct": False}, {"direct": True}])
+            for destination in expected:
+                destination.write_bytes(b"previous firmware")
+            with self.running_server(root, dry_run=True) as session:
+                result, log = self.upload_update(session, archive)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr + log)
+                for destination in expected:
+                    self.assertEqual(destination.read_bytes(), b"previous firmware")
+
+    def test_small_payloads_and_multiple_buffers(self):
+        sizes = (0, 1, 15, 16, 17, 1024 * 1024 + 17)
+        with tempfile.TemporaryDirectory(prefix="swupdate-crypt-") as temporary:
+            root = Path(temporary)
+            self.make_update(root)
+            with self.running_server(root) as session:
+                for size in sizes:
+                    with self.subTest(size=size):
+                        payload = (bytes(range(256)) * (size // 256 + 1))[:size]
+                        archive, expected = self.make_update(root, [
+                            {"payload": payload, "direct": False}, {"payload": payload, "direct": True},
+                        ])
+                        self.assert_uploaded(session, archive, expected)
+
+    def test_description_encryption_mode_mismatch(self):
+        for save_stream in (False, True):
+            with self.subTest(save_stream=save_stream):
+                with tempfile.TemporaryDirectory(prefix="swupdate-crypt-") as temporary:
+                    root = Path(temporary)
+                    archive, expected = self.make_update(root, encrypt_description=not ENCRYPT_DESCRIPTION)
+                    for destination in expected:
+                        destination.write_bytes(b"previous firmware")
+                    with self.running_server(root, save_stream=save_stream) as session:
+                        log = self.assert_rejected(session, archive)
+                        self.assertNotIn("Installing file ", log)
+                        for destination in expected:
+                            self.assertEqual(destination.read_bytes(), b"previous firmware")
+                        archive, expected = self.make_update(root)
+                        self.assert_uploaded(session, archive, expected)
+
+    def test_partial_multi_artifact_failure_and_retry(self):
+        for direct in (False, True):
+            with self.subTest(direct=direct), tempfile.TemporaryDirectory(prefix="swupdate-partial-") as temporary:
+                root = Path(temporary)
+                specs = [{"payload": bytes([index]) * (BOUNDARY + index),
+                          "direct": direct, "atomic": True} for index in range(3)]
+                # The hash remains valid: fail at the second installation, after caching.
+                specs[1]["attributes"] = {"ivt": "z" * 32}
+                archive, expected = self.make_update(root, specs)
+                targets = list(expected)
+                for target in targets:
+                    target.write_bytes(b"previous firmware")
+                with self.running_server(root) as session:
+                    self.assert_rejected(session, archive)
+                    self.assertEqual(targets[0].read_bytes(), expected[targets[0]])
+                    for target in targets[1:]:
+                        self.assertEqual(target.read_bytes(), b"previous firmware")
+                    self.assertFalse(any(root.glob("*.tmp")))
+                    del specs[1]["attributes"]
+                    archive, expected = self.make_update(root, specs)
+                    self.assert_uploaded(session, archive, expected)
+
+    def test_configured_description_and_signature_size_limits(self):
+        # The limit applies to stored CPIO bytes, including AES padding, and is exclusive.
+        for save_stream, entry, padding in itertools.product(
+                (False, True), ("sw-description", "sw-description.sig"), (-1, 0, 1)):
+            for description_size in ((4095, 4096, 4097) if entry == "sw-description" else (None,)):
+                with self.subTest(save_stream=save_stream, entry=entry, padding=padding,
+                                  description_size=description_size):
+                    with tempfile.TemporaryDirectory(prefix="swupdate-limits-") as temporary:
+                        root = Path(temporary)
+                        archive, payload, _ = self.make_swu(root, 257, 256, description_size,
+                                                            modes=("copied",))
+                        target = root / "copied.out"
+                        target.write_bytes(b"previous firmware")
+                        size = self.archive_entries(archive)[entry][1]
+                        with self.running_server(root, save_stream=save_stream,
+                                                 description_limit=size + padding) as session:
+                            if padding > 0:
+                                self.assert_uploaded(session, archive, {target: payload})
+                            else:
+                                self.assert_rejected(session, archive)
+                                self.assertEqual(target.read_bytes(), b"previous firmware")
+
+    def test_concurrent_encrypted_updates_are_serialized(self):
+        for direct in (False, True):
+            with self.subTest(direct=direct), tempfile.TemporaryDirectory(prefix="swupdate-concurrent-") as temporary:
+                root = Path(temporary)
+                archive, first = self.make_update(root, [{"direct": direct, "atomic": True}])
+                data = archive.read_bytes()
+                cutoff = self.archive_entries(archive)["payload-0.enc"][0] + 1024
+                # The competing request has its own key and IV in signed metadata.
+                key, iv = "ab" * 16, "cd" * 16
+                archive, second = self.make_update(root, [{
+                    "name": "second.enc", "destination": "second.out", "direct": direct,
+                    "key": key, "iv": iv, "attributes": {"aes-key": key, "ivt": iv},
+                }])
+                for target in (*first, *second):
+                    target.write_bytes(b"previous firmware")
+                with self.running_server(root) as session, self.streaming_client(session) as client:
+                    start = session["log"].stat().st_size
+                    client.stdin.write(data[:cutoff])
+                    client.stdin.flush()
+                    self.wait_for_log(session, "filename payload-0.enc", start)
+                    self.assert_rejected(session, archive)
+                    self.assertIsNone(client.poll())
+                    for target in second:
+                        self.assertEqual(target.read_bytes(), b"previous firmware")
+                    client.stdin.write(data[cutoff:])
+                    client.stdin.close()
+                    self.assertEqual(client.wait(timeout=10), 0,
+                                     (root / "stream-client.log").read_text(errors="replace"))
+                    self.wait_for_log(session, "Waiting for requests...", start)
+                    for target, payload in first.items():
+                        self.assertEqual(target.read_bytes(), payload)
+                    self.assert_uploaded(session, archive, second)
+
+    @unittest.skipUnless(SHELLSCRIPTS, "build without shell script handler (pass --shellscripts when enabled)")
+    def test_encrypted_script_phases_and_failure_boundaries(self):
+        # All hooks are encrypted archive entries covered by the signed description.
+        cases = {
+            "success": (["preinst", "postinst"], True),
+            "preinst": (["preinst", "postfailure"], False),
+            "postinst": (["preinst", "postinst", "postfailure"], True),
+            "cached-handler": (["preinst", "postfailure"], False),
+            "script-decryption": (["postfailure"], False),
+            "postfailure-error": (["preinst", "postfailure"], False),
+            "streamed-handler": ([], False),
+            "signature": ([], False),
+            "hash": ([], False),
+            "dry-run": ([], False),
+        }
+        for case, (phases, installed) in cases.items():
+            with self.subTest(case=case), tempfile.TemporaryDirectory(prefix="swupdate-hooks-") as temporary:
+                root = Path(temporary)
+                phase_log = root / "phases.log"
+                script = (f'#!/bin/sh\necho "$1" >> {shlex.quote(str(phase_log))}\n'
+                          + (f'[ "$1" != "{case}" ]\n' if case in ("preinst", "postinst") else "exit 0\n"))
+                if case == "postfailure-error":
+                    script = f'#!/bin/sh\necho "$1" >> {shlex.quote(str(phase_log))}\nexit 23\n'
+                image = {"direct": case == "streamed-handler", "atomic": True}
+                if case.endswith("handler"):
+                    image["attributes"] = {"ivt": "z" * 32}
+                elif case == "hash":
+                    image["attributes"] = {"sha256": "a5" * 32}
+                artifacts = [{"section": "scripts", "payload": script.encode()}, image]
+                if case == "script-decryption":
+                    artifacts.append({"section": "scripts", "payload": b"#!/bin/sh\nexit 0\n",
+                                      "attributes": {"ivt": "z" * 32}})
+                archive, expected = self.make_update(
+                    root, artifacts, signature="invalid" if case == "signature" else "valid",
+                )
+                target, payload = next(iter(expected.items()))
+                target.write_bytes(b"previous firmware")
+                with self.running_server(root) as session:
+                    result, log = self.upload_update(session, archive, dry_run=case == "dry-run")
+                    self.assertEqual(result.returncode == 0, case in ("success", "dry-run"),
+                                     result.stdout + result.stderr + log)
+                    actual = phase_log.read_text().splitlines() if phase_log.exists() else []
+                    self.assertEqual(actual, phases, log)
+                    if case == "postfailure-error":
+                        self.assertIn("POST FAILURE scripts return error, ignoring", log)
+                    self.assertEqual(target.read_bytes(), payload if installed else b"previous firmware", log)
+                    self.assertIsNone(session["process"].poll(), log)
+                    # The next accepted update runs both phases after any failure.
+                    phase_log.unlink(missing_ok=True)
+                    archive, expected = self.make_update(root, [
+                        {"section": "scripts", "payload": (f'#!/bin/sh\necho "$1" >> '
+                         f'{shlex.quote(str(phase_log))}\n').encode()},
+                        {"direct": False, "atomic": True},
+                    ])
+                    self.assert_uploaded(session, archive, expected)
+                    self.assertEqual(phase_log.read_text().splitlines(), ["preinst", "postinst"])
 
 
 if __name__ == "__main__":
