@@ -482,6 +482,46 @@ static void test_parser_encryption(void **state)
 	}
 }
 
+static void test_parser_encryption_metadata_lengths(void **state)
+{
+	static const size_t lengths[] = {
+		0, 1, 2, 30, 31, 32, 33, 34, 46, 47, 48, 49, 50, 62, 63, 64, 65, 66,
+	};
+	static const char * const attributes[] = { "ivt", "aes-key" };
+	char value[67], cfg[1024], json[1024];
+
+	(void)state;
+	for (size_t field = 0; field < ARRAY_SIZE(attributes); field++) {
+		for (size_t i = 0; i < ARRAY_SIZE(lengths); i++) {
+			size_t len = lengths[i];
+			bool valid = field == 0 ? len == 32 : len == 32 || len == 48 || len == 64;
+
+			memset(value, 'a', len);
+			value[len] = '\0';
+			snprintf(cfg, sizeof(cfg),
+				 "images: ( { filename = \"encrypted\"; device = \"/dev/a\"; "
+				 "encrypted = true; %s = \"%s\"; } );", attributes[field], value);
+			snprintf(json, sizeof(json),
+				 "\"images\": [ { \"filename\": \"encrypted\", \"device\": \"/dev/a\", "
+				 "\"encrypted\": true, \"%s\": \"%s\" } ]",
+				 attributes[field], value);
+			const struct swd description = { .cfg = cfg, .json = json };
+
+			FOR_EACH_FORMAT(f) {
+				sw_init();
+				assert_int_equal(parse_swd(&description, f), 0);
+				struct img_type *img = find_image(&sw.images, "encrypted");
+
+				assert_non_null(img);
+				assert_true(img->is_encrypted);
+				assert_string_equal(field == 0 ? img->ivt_ascii : img->aes_ascii,
+						    valid ? value : "");
+				sw_free();
+			}
+		}
+	}
+}
+
 static void test_parser_properties(void **state)
 {
 	(void)state;
@@ -991,6 +1031,7 @@ int main(void)
 		cmocka_unit_test(test_parser_default_types),
 		cmocka_unit_test(test_parser_attributes),
 		cmocka_unit_test(test_parser_encryption),
+		cmocka_unit_test(test_parser_encryption_metadata_lengths),
 		cmocka_unit_test(test_parser_properties),
 		cmocka_unit_test(test_parser_versions),
 		cmocka_unit_test(test_parser_selection),

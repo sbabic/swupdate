@@ -32,6 +32,7 @@
 #endif
 
 #include "swupdate_crypto.h"
+#include "util.h"
 #include "swupdate.h"
 
 #define DATADIR "test/data/"
@@ -81,6 +82,34 @@ static void test_verify_cms_without_crl(void **state)
 	error = swupdate_verify_file(config.dgst, DATADIR "signature.cms",
 		DATADIR "to-be-signed", NULL);
 	assert_int_equal(error, 0);
+}
+
+static void test_verify_cms_bad_input_and_recovery(void **state)
+{
+	struct swupdate_cfg config = { 0 };
+	static const struct {
+		const char *signature;
+		const char *content;
+	} cases[] = {
+		{ DATADIR "missing-signature.cms", DATADIR "to-be-signed" },
+		{ DATADIR "to-be-signed.license", DATADIR "to-be-signed" },
+		{ DATADIR "signature.cms", DATADIR "to-be-signed.license" },
+	};
+
+	int result;
+
+	(void)state;
+	select_cms_provider(&config);
+	assert_int_equal(swupdate_dgst_init(&config, DATADIR "cms-ca.cert.pem"), 0);
+	for (size_t i = 0; i < ARRAY_SIZE(cases); i++) {
+		result = swupdate_verify_file(config.dgst, cases[i].signature,
+					      cases[i].content, NULL);
+		assert_int_not_equal(result, 0);
+		/* An earlier verification error must not poison the next request. */
+		result = swupdate_verify_file(config.dgst, DATADIR "signature.cms",
+					      DATADIR "to-be-signed", NULL);
+		assert_int_equal(result, 0);
+	}
 }
 
 static void test_verify_cms_with_revoked_signer_crl(void **state)
@@ -431,6 +460,7 @@ int main(void)
 #endif
 #if defined(CONFIG_SIGALG_CMS) && defined(CONFIG_SSL_IMPL_OPENSSL)
 		cmocka_unit_test(test_verify_cms_without_crl),
+		cmocka_unit_test(test_verify_cms_bad_input_and_recovery),
 		cmocka_unit_test(test_verify_cms_with_revoked_signer_crl),
 		cmocka_unit_test(test_verify_cms_with_revoked_signer_der_crl),
 		cmocka_unit_test(test_verify_cms_with_nonrevoked_crl),
