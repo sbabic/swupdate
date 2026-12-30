@@ -748,6 +748,59 @@ static void test_util_output_file_follows_symlinks(void **state)
 	rmdir(path("real-directory"));
 }
 
+static void test_util_directory_creation_and_removal(void **state)
+{
+	(void)state;
+	char nested[512];
+	char root[] = "/";
+	struct stat st;
+	int fd;
+
+	snprintf(nested, sizeof(nested), "%s/tree/sub/leaf", tmpdir);
+	assert_int_equal(mkpath(nested, 0700), 0);
+	assert_int_equal(mkpath(nested, 0700), 0);
+	assert_int_equal(stat(nested, &st), 0);
+	assert_true(S_ISDIR(st.st_mode));
+	assert_int_equal(st.st_mode & 0777, 0700);
+	assert_int_equal(mkpath(NULL, 0700), -EINVAL);
+	assert_int_equal(mkpath(root, 0700), 0);
+	fd = create_file("keep", "outside tree", 12);
+	close(fd);
+	/* Removing a tree must remove the symlink, without following its target. */
+	assert_int_equal(symlink(path("keep"), path("tree/sub/link")), 0);
+	fd = create_file("tree/sub/leaf/data", "data", 4);
+	close(fd);
+	assert_int_equal(swupdate_remove_directory("tree"), 0);
+	assert_int_equal(access(path("tree"), F_OK), -1);
+	assert_int_equal(access(path("keep"), F_OK), 0);
+	assert_int_equal(swupdate_remove_directory("tree"), 0);
+	assert_int_equal(swupdate_remove_directory("keep"), -ENODEV);
+	snprintf(nested, sizeof(nested), "%s/keep/child", tmpdir);
+	assert_int_equal(mkpath(nested, 0700), -ENOTDIR);
+	unlink(path("keep"));
+}
+
+static void test_util_mkpath_existing_file_and_parent_error(void **state)
+{
+	(void)state;
+	char filename[512], parent[512], child[512], dot[] = ".";
+	int ret, fd = create_file("not-a-directory", "keep", 4);
+
+	close(fd);
+	snprintf(filename, sizeof(filename), "%s/not-a-directory", tmpdir);
+	ret = mkpath(filename, 0700);
+	unlink(filename);
+	assert_int_equal(ret, -ENOTDIR);
+	assert_int_equal(mkpath(dot, 0700), 0);
+	snprintf(parent, sizeof(parent), "%s/denied", tmpdir);
+	snprintf(child, sizeof(child), "%s/denied/child", tmpdir);
+	denied_directory = parent;
+	ret = mkpath(child, 0700);
+	denied_directory = NULL;
+	assert_int_equal(ret, -EACCES);
+	assert_int_equal(access(child, F_OK), -1);
+}
+
 
 
 
@@ -793,6 +846,8 @@ int main(void)
 	    cmocka_unit_test(test_util_hardware_revision_match),
 	    cmocka_unit_test(test_util_output_file_and_same_file),
 	    cmocka_unit_test(test_util_output_file_follows_symlinks),
+	    cmocka_unit_test(test_util_directory_creation_and_removal),
+	    cmocka_unit_test(test_util_mkpath_existing_file_and_parent_error),
 	    cmocka_unit_test(test_util_read_lines_eof_after_wouldblock),
 	};
 	error_count += cmocka_run_group_tests_name("util", util_tests,

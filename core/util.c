@@ -480,18 +480,27 @@ int read_file_into_buf(const char *filename, unsigned char **buffer, size_t *len
 
 int mkpath(char *dir, mode_t mode)
 {
+	struct stat st;
+	int ret;
+
 	if (!dir) {
 		return -EINVAL;
 	}
 
-	if (strlen(dir) == 1 && dir[0] == '/')
+	if (!strcmp(dir, "/") || !strcmp(dir, "."))
 		return 0;
 
-	(void) mkpath(dirname(strdupa(dir)), mode);
+	ret = mkpath(dirname(strdupa(dir)), mode);
+	if (ret)
+		return ret;
 
 	if (mkdir(dir, mode) == -1) {
 		if (errno != EEXIST)
 			return -errno;
+		if (stat(dir, &st))
+			return -errno;
+		if (!S_ISDIR(st.st_mode))
+			return -ENOTDIR;
 	}
 	return 0;
 }
