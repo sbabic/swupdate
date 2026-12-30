@@ -7,6 +7,7 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <setjmp.h>
 #include <cmocka.h>
 #include "swupdate_status.h"
@@ -236,6 +237,24 @@ static void test_level_unknown(void **state)
 	assert_int_equal(level_to_rfc_5424(9999), 7);
 }
 
+static void test_util_read_lines_eof_after_wouldblock(void **state)
+{
+	(void)state;
+	int fds[2], offset = 0;
+	char buffer[8] = "keep";
+
+	assert_int_equal(pipe(fds), 0);
+	assert_int_equal(swupdate_file_setnonblock(fds[0], true), 0);
+	assert_int_equal(read_lines_notify(fds[0], buffer, sizeof(buffer), &offset, TRACELEVEL), -EAGAIN);
+	close(fds[1]);
+	/* A successful read returning EOF does not clear a previous errno. */
+	errno = EAGAIN;
+	assert_int_equal(read_lines_notify(fds[0], buffer, sizeof(buffer), &offset, TRACELEVEL), 0);
+	assert_int_equal(offset, 0);
+	assert_string_equal(buffer, "keep");
+	close(fds[0]);
+}
+
 int main(void)
 {
 	int error_count = 0;
@@ -252,7 +271,8 @@ int main(void)
 	    cmocka_unit_test(test_util_size_delimiter_match),
 	    cmocka_unit_test(test_util_is_filename_valid),
 	    cmocka_unit_test(test_util_substring),
-	    cmocka_unit_test(test_util_compare_versions)
+	    cmocka_unit_test(test_util_compare_versions),
+	    cmocka_unit_test(test_util_read_lines_eof_after_wouldblock)
 	};
 	error_count += cmocka_run_group_tests_name("util", util_tests,
 						   util_setup, util_teardown);

@@ -1297,7 +1297,7 @@ int read_lines_notify(int fd, char *buf, int buf_size, int *buf_offset,
 
 	n = read(fd, &buf[offset], buf_size - offset - 1);
 	if (n <= 0)
-		return -errno;
+		return n < 0 ? -errno : 0;
 
 	/* replace zeroes with @ signs */
 	for (unsigned int index = 0; index < n; index++) {
