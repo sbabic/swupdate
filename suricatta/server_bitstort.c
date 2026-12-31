@@ -36,12 +36,14 @@
 #include <sys/queue.h>
 #include <json-c/json.h>
 #include <libwebsockets.h>
+#ifdef CONFIG_SSL_IMPL_OPENSSL
+#include <openssl/evp.h>
+#include <openssl/x509.h>
+#endif
 #ifdef CONFIG_SURICATTA_BITSTORT_KEY
 #include <fcntl.h>
-#include <openssl/evp.h>
 #include <openssl/ec.h>
 #include <openssl/pem.h>
-#include <openssl/x509.h>
 #endif
 #include <util.h>
 #include <network_ipc.h>
@@ -335,6 +337,93 @@ static void send_json(json_object *json)
 	send_json_force(json, false);
 }
 
+#ifdef CONFIG_SSL_IMPL_OPENSSL
+static char *base64(const unsigned char *in, int len)
+{
+	char *out = malloc(4 * ((len + 2) / 3) + 1);
+
+	if (out)
+		EVP_EncodeBlock((unsigned char *)out, in, len);
+	return out;
+}
+
+/*
+ * pinnedpubkey names the public key the server must have, as libcurl
+ * takes it for the download: "sha256//" and the SHA-256 of the key (its
+ * SubjectPublicKeyInfo in DER) in base64, several separated by ';'.
+ * libcurl also takes the name of a file there, which is not supported.
+ */
+static bool pin_wellformed(const char *pins)
+{
+	if (!*pins)
+		return false;
+	while (*pins) {
+		size_t len = strcspn(pins, ";");
+
+		/* A SHA-256 in base64 has 44 characters */
+		if (len != 8 + 44 || strncmp(pins, "sha256//", 8))
+			return false;
+		pins += len;
+		if (*pins == ';')
+			pins++;
+	}
+	return true;
+}
+
+/* True if the certificate the server showed has one of the pinned keys */
+static bool pin_matches(struct lws *wsi, const char *pins)
+{
+	union lws_tls_cert_info_results *info;
+	unsigned char *der = NULL, md[EVP_MAX_MD_SIZE];
+	const unsigned char *p;
+	unsigned int mdlen = 0;
+	size_t size = 16384;
+	X509 *cert = NULL;
+	char *hash = NULL;
+	bool found = false;
+	int len;
+
+	info = malloc(size);
+	if (!info)
+		return false;
+	if (lws_tls_peer_cert_info(wsi, LWS_TLS_CERT_INFO_DER_RAW, info,
+				   size - sizeof(*info) + sizeof(info->ns.name)) ||
+	    info->ns.len <= 0) {
+		ERROR("The certificate of the server cannot be read to check its "
+		      "public key");
+		goto out;
+	}
+	p = (const unsigned char *)info->ns.name;
+	cert = d2i_X509(NULL, &p, info->ns.len);
+	if (!cert)
+		goto out;
+	len = i2d_X509_PUBKEY(X509_get_X509_PUBKEY(cert), &der);
+	if (len <= 0 || !EVP_Digest(der, len, md, &mdlen, EVP_sha256(), NULL) ||
+	    mdlen != 32)
+		goto out;
+	hash = base64(md, mdlen);
+	if (!hash)
+		goto out;
+	while (*pins && !found) {
+		size_t n = strcspn(pins, ";");
+
+		found = n == 8 + strlen(hash) && !strncmp(pins + 8, hash, n - 8);
+		pins += n;
+		if (*pins == ';')
+			pins++;
+	}
+	if (!found)
+		ERROR("The public key of the server (sha256//%s) is not the "
+		      "pinned one", hash);
+out:
+	free(hash);
+	OPENSSL_free(der);
+	X509_free(cert);
+	free(info);
+	return found;
+}
+#endif
+
 #ifdef CONFIG_SURICATTA_BITSTORT_KEY
 /*
  * The device's key: ECDSA on P-256 or P-384, the private key in a PEM
@@ -346,15 +435,6 @@ static void key_free(struct devkey *key)
 	EVP_PKEY_free(key->pkey);
 	free(key->pub);
 	memset(key, 0, sizeof(*key));
-}
-
-static char *base64(const unsigned char *in, int len)
-{
-	char *out = malloc(4 * ((len + 2) / 3) + 1);
-
-	if (out)
-		EVP_EncodeBlock((unsigned char *)out, in, len);
-	return out;
 }
 
 /* NID of the curve of an EC key, NID_undef for any other key */
@@ -1242,6 +1322,15 @@ static int callback_bitstort(struct lws *wsi, enum lws_callback_reasons reason,
 		const char *token = srv.targettoken ? srv.targettoken : srv.gatewaytoken;
 		char *value;
 
+#ifdef CONFIG_SSL_IMPL_OPENSSL
+		/*
+		 * Before anything is sent on the connection: a token must
+		 * not reach a server with another key.
+		 */
+		if (channel_data_defaults.pinnedpubkey &&
+		    !pin_matches(wsi, channel_data_defaults.pinnedpubkey))
+			return -1;
+#endif
 		if (srv.conn_key) {
 			/* The key is proven after the upgrade */
 			scheme = "DeviceKey";
@@ -1959,6 +2048,22 @@ static server_op_res_t server_start(const char *fname, int argc, char *argv[])
 		ERROR("The certificate of a server given by an IPv6 address cannot be "
 		      "checked: use a host name in the URL, or -x");
 		return SERVER_EINIT;
+	}
+	if (channel_data_defaults.pinnedpubkey) {
+#ifdef CONFIG_SSL_IMPL_OPENSSL
+		if (!pin_wellformed(channel_data_defaults.pinnedpubkey)) {
+			ERROR("pinnedpubkey must be sha256// and the SHA-256 of the "
+			      "server's public key in base64, several separated by ';'");
+			return SERVER_EINIT;
+		}
+		if (strncmp(srv.url, "https://", 8) && strncmp(srv.url, "wss://", 6)) {
+			ERROR("pinnedpubkey is set, but the URL is not https://");
+			return SERVER_EINIT;
+		}
+#else
+		ERROR("pinnedpubkey needs SWUpdate built with OpenSSL");
+		return SERVER_EINIT;
+#endif
 	}
 	if (srv.metrics_ns && !swupdate_vars_namespace_exists(srv.metrics_ns)) {
 		ERROR("metrics-namespace %s is not in %s, no metrics are sent",

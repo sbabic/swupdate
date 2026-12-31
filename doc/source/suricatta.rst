@@ -732,6 +732,20 @@ in the configuration, or the ``enable`` IPC command), the connection stays
 open, but an update sent by the server is not started: it waits until
 suricatta is enabled again.
 
+With ``pinnedpubkey`` in the configuration the device talks only to a
+server with that public key: the key is checked on the WebSocket before a
+token or anything else is sent, and by libcurl for the download. This holds
+also when an authority that the device trusts issues a certificate for the
+same name to somebody else. The value is ``sha256//`` and the SHA-256 of the
+key in base64, as this prints it for a certificate::
+
+    openssl x509 -in server.crt -pubkey -noout | openssl pkey -pubin -outform DER |
+        openssl dgst -sha256 -binary | openssl base64
+
+Name a second key, separated by ``;``, before the server changes its key:
+a device that only knows the old one cannot be reached any more, not even
+to be told the new one. The check needs SWUpdate built with OpenSSL.
+
 An IPv6 address in the URL is written in brackets, as in
 ``http://[fd00::1]:8080``. With ``https``, libwebsockets cannot check the
 certificate of a server given by an IPv6 address, and SWUpdate refuses to
