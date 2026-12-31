@@ -60,6 +60,7 @@ typedef struct {
 	char *sslcert;
 	char *ciphers;
 	char *tls_group;	/* TLS key exchange groups */
+	char *pinnedpubkey;	/* The server's public key, as libcurl takes it */
 	char *proxy;
 	char *info;
 	char *auth_token;

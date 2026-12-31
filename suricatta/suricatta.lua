@@ -264,6 +264,7 @@ suricatta.channel = {
     --- @field sslcert             string | nil   `CURLOPT_SSLCERT` - SSL client certificate
     --- @field ciphers             string | nil   `CURLOPT_SSL_CIPHER_LIST` - ciphers to use for TLS
     --- @field tls_group           string | nil   `CURLOPT_SSL_EC_CURVES` - TLS key exchange groups to require
+    --- @field pinnedpubkey        string | nil   `CURLOPT_PINNEDPUBLICKEY` - Public key the server must have
     --- @field proxy               string | nil   `CURLOPT_PROXY` - proxy to use
     --- @field info                string | nil   `swupdate_request`'s info field as in `include/network_ipc.h`
     --- @field auth_token          string | nil   String appended to Header

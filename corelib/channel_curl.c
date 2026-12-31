@@ -780,6 +780,27 @@ channel_op_res_t channel_set_options(channel_t *this, channel_data_t *channel_da
 	}
 
 	/*
+	 * The public key the server must have. It is checked on top of
+	 * the certificate, and also when the certificate is not checked.
+	 */
+	if (channel_data->pinnedpubkey) {
+#if LIBCURL_VERSION_NUM >= 0x072700 /* 7.39.0 */
+		if (curl_easy_setopt(channel_curl->handle,
+				      CURLOPT_PINNEDPUBLICKEY,
+				      channel_data->pinnedpubkey) != CURLE_OK) {
+			ERROR("pinnedpubkey is set, but not supported by the TLS backend");
+			result = CHANNEL_EINIT;
+			goto cleanup;
+		}
+#else
+		ERROR("pinnedpubkey is set but libcurl %s is too old, minimum 7.39.0 version required",
+		      LIBCURL_VERSION);
+		result = CHANNEL_EINIT;
+		goto cleanup;
+#endif
+	}
+
+	/*
 	 * Check if there is a restricted list of ciphers to be used
 	 */
 	if (channel_data->ciphers) {

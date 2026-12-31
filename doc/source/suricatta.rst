@@ -608,6 +608,11 @@ The available configuration options for the ``gservice`` section are:
 | ``tls_group``              | string  | Allowed TLS key exchange groups, colon separated. The       |
 |                            |         | handshake fails if the server supports none of them.        |
 +----------------------------+---------+-------------------------------------------------------------+
+| ``pinnedpubkey``           | string  | Public key the server must have, in the format of CURL:     |
+|                            |         | ``sha256//`` and the SHA-256 of the key in base64, several  |
+|                            |         | separated by ``;``. It is checked in addition to the        |
+|                            |         | certificate, and also with ``nocheckcert``.                 |
++----------------------------+---------+-------------------------------------------------------------+
 | ``proxy``                  | string  | HTTP proxy address to reach the server.                     |
 +----------------------------+---------+-------------------------------------------------------------+
 | ``interface``              | string  | Network interface or IP address to bind communication to.   |

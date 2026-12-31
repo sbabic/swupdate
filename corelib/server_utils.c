@@ -54,6 +54,9 @@ int channel_settings(void *elem, void *data)
 	GET_FIELD_STRING_RESET(LIBCFG_PARSER, elem, "tls_group", tmp);
 	if (strlen(tmp))
 		SETSTRING(chan->tls_group, tmp);
+	GET_FIELD_STRING_RESET(LIBCFG_PARSER, elem, "pinnedpubkey", tmp);
+	if (strlen(tmp))
+		SETSTRING(chan->pinnedpubkey, tmp);
 	GET_FIELD_STRING_RESET(LIBCFG_PARSER, elem, "sslcert", tmp);
 	if (strlen(tmp))
 		SETSTRING(chan->sslcert, tmp);
