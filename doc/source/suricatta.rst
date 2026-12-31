@@ -763,8 +763,8 @@ The options are those of the hawkBit server, as far as they apply:
 
 In the configuration file the settings are read from the ``suricatta``
 section and then from a ``bitstort`` section: ``tenant``, ``id``, ``url``,
-``targettoken``, ``gatewaytoken``, ``keyfile``, and the settings of the channel
-(``cafile``, ``sslkey``, ``sslcert``, ...). A device with ``sslkey`` and
+``targettoken``, ``gatewaytoken``, ``keyfile``, ``keycurve``, and the settings
+of the channel (``cafile``, ``sslkey``, ``sslcert``, ...). A device with ``sslkey`` and
 ``sslcert`` and without a token authenticates with its certificate.
 ``slot-variable`` and ``bootcount-variable`` name variables of the
 bootloader's environment: their values are reported to the server as the
@@ -812,10 +812,15 @@ program that stops measuring should remove its variables.
 
 With ``-K`` (``CONFIG_SURICATTA_BITSTORT_KEY``, it needs OpenSSL) the device
 enrols with a key of its own and no token has to be put on it. The file
-holds an ECDSA P-256 private key in PEM; if it is missing, the key is
-created at the first start, readable by the owner only. The server gets the
-public key and a signature over a value it chose. A key the server does not
-know waits there until somebody accepts it, and the device tries again by
+holds an ECDSA private key on P-256 or P-384 in PEM; if it is missing, the
+key is created at the first start, readable by the owner only, on the curve
+named by ``keycurve`` in the ``bitstort`` section: ``P-384`` by default, or
+``P-256``. A Bitstort server before 0.9.0 takes P-256 keys only: set
+``keycurve = "P-256"`` for it. An existing key is used on its own curve, so
+devices that already have a P-256 key keep it, and a key created with
+``openssl`` works too. The server gets the public key and a signature over a
+value it chose, with SHA-256 for P-256 and SHA-384 for P-384. A key the
+server does not know waits there until somebody accepts it, and the device tries again by
 itself; the fingerprint to compare is logged at start (SHA-256 of the public
 key in DER, as ``openssl pkey -pubout -outform DER | sha256sum`` prints it).
 To change the key, store the new private key as ``<file>.new``: at the next

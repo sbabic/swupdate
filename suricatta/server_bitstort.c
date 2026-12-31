@@ -27,6 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <errno.h>
 #include <getopt.h>
 #include <time.h>
@@ -107,6 +108,8 @@ struct deployment {
 /* A key of the device, to enrol at the server in place of a token */
 struct devkey {
 	void *pkey;		/* EVP_PKEY */
+	const void *md;		/* EVP_MD of the signatures, by the curve */
+	const char *curve;	/* "P-256" or "P-384" */
 	char *pub;		/* public key, DER in base64 */
 	char fingerprint[65];	/* SHA-256 of the public key, hex */
 };
@@ -128,6 +131,8 @@ static struct {
 	char *gatewaytoken;
 	char *keyfile;
 	char *newkeyfile;		/* keyfile.new: a key to change to */
+	char *keycurve;			/* curve of a key that is created */
+	int keycurve_nid;
 	char *slotvar;
 	char *bootcountvar;
 	struct dict identify;
@@ -332,8 +337,9 @@ static void send_json(json_object *json)
 
 #ifdef CONFIG_SURICATTA_BITSTORT_KEY
 /*
- * The device's key: ECDSA P-256, the private key in a PEM file. The
- * server gets the public key and a signature over a value it chose.
+ * The device's key: ECDSA on P-256 or P-384, the private key in a PEM
+ * file. The server gets the public key and a signature over a value it
+ * chose, with SHA-256 for P-256 and SHA-384 for P-384.
  */
 static void key_free(struct devkey *key)
 {
@@ -351,6 +357,24 @@ static char *base64(const unsigned char *in, int len)
 	return out;
 }
 
+/* NID of the curve of an EC key, NID_undef for any other key */
+static int key_curve(EVP_PKEY *pkey)
+{
+	if (EVP_PKEY_base_id(pkey) != EVP_PKEY_EC)
+		return NID_undef;
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+	char name[80];
+
+	if (!EVP_PKEY_get_group_name(pkey, name, sizeof(name), NULL))
+		return NID_undef;
+	return OBJ_sn2nid(name);
+#else
+	const EC_KEY *ec = EVP_PKEY_get0_EC_KEY(pkey);
+
+	return ec ? EC_GROUP_get_curve_name(EC_KEY_get0_group(ec)) : NID_undef;
+#endif
+}
+
 /* Takes over pkey, also when it fails */
 static int key_set(struct devkey *key, EVP_PKEY *pkey)
 {
@@ -359,8 +383,17 @@ static int key_set(struct devkey *key, EVP_PKEY *pkey)
 	int len;
 
 	key_free(key);
-	if (EVP_PKEY_base_id(pkey) != EVP_PKEY_EC || EVP_PKEY_bits(pkey) != 256) {
-		ERROR("The device key must be an ECDSA P-256 key");
+	switch (key_curve(pkey)) {
+	case NID_X9_62_prime256v1:
+		key->md = EVP_sha256();
+		key->curve = "P-256";
+		break;
+	case NID_secp384r1:
+		key->md = EVP_sha384();
+		key->curve = "P-384";
+		break;
+	default:
+		ERROR("The device key must be an ECDSA key on P-256 or P-384");
 		goto err;
 	}
 	len = i2d_PUBKEY(pkey, &der);
@@ -409,7 +442,7 @@ static int key_create(const char *path, struct devkey *key)
 	int fd, ret = -EIO;
 
 	if (!ctx || EVP_PKEY_keygen_init(ctx) <= 0 ||
-	    EVP_PKEY_CTX_set_ec_paramgen_curve_nid(ctx, NID_X9_62_prime256v1) <= 0 ||
+	    EVP_PKEY_CTX_set_ec_paramgen_curve_nid(ctx, srv.keycurve_nid) <= 0 ||
 	    EVP_PKEY_keygen(ctx, &pkey) <= 0) {
 		ERROR("A device key cannot be created");
 		goto out;
@@ -466,7 +499,7 @@ static char *key_sign(struct devkey *key, const char *what, const char *nonce)
 		text = NULL;
 		goto out;
 	}
-	if (EVP_DigestSignInit(ctx, NULL, EVP_sha256(), NULL, key->pkey) <= 0 ||
+	if (EVP_DigestSignInit(ctx, NULL, key->md, NULL, key->pkey) <= 0 ||
 	    EVP_DigestSign(ctx, NULL, &siglen, (unsigned char *)text, strlen(text)) <= 0)
 		goto out;
 	sig = malloc(siglen);
@@ -1801,6 +1834,9 @@ static int server_bitstort_settings(void *elem, void  __attribute__ ((__unused__
 	GET_FIELD_STRING_RESET(LIBCFG_PARSER, elem, "keyfile", tmp);
 	if (strlen(tmp))
 		SETSTRING(srv.keyfile, tmp);
+	GET_FIELD_STRING_RESET(LIBCFG_PARSER, elem, "keycurve", tmp);
+	if (strlen(tmp))
+		SETSTRING(srv.keycurve, tmp);
 	/* Variables of the bootloader with the running slot and the boot counter */
 	/* Namespace of libubootenv with the metrics to send */
 	GET_FIELD_STRING_RESET(LIBCFG_PARSER, elem, "metrics-namespace", tmp);
@@ -1944,6 +1980,14 @@ static server_op_res_t server_start(const char *fname, int argc, char *argv[])
 			      "but just one at a time is supported.");
 			return SERVER_EINIT;
 		}
+		if (!srv.keycurve || !strcasecmp(srv.keycurve, "P-384")) {
+			srv.keycurve_nid = NID_secp384r1;
+		} else if (!strcasecmp(srv.keycurve, "P-256")) {
+			srv.keycurve_nid = NID_X9_62_prime256v1;
+		} else {
+			ERROR("keycurve must be P-256 or P-384, not %s", srv.keycurve);
+			return SERVER_EINIT;
+		}
 		if (asprintf(&srv.newkeyfile, "%s.new", srv.keyfile) == ENOMEM_ASPRINTF)
 			return SERVER_EINIT;
 		ret = key_load(srv.keyfile, &srv.key);
@@ -1953,8 +1997,8 @@ static server_op_res_t server_start(const char *fname, int argc, char *argv[])
 		}
 		if (ret)
 			return SERVER_EINIT;
-		INFO("Device key: ECDSA P-256, fingerprint (SHA-256) %s",
-		     srv.key.fingerprint);
+		INFO("Device key: ECDSA %s, fingerprint (SHA-256) %s",
+		     srv.key.curve, srv.key.fingerprint);
 #else
 		ERROR("a key file needs CONFIG_SURICATTA_BITSTORT_KEY");
 		return SERVER_EINIT;
