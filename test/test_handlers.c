@@ -37,6 +37,62 @@
 
 static char tmpdir[] = "/tmp/swupdate-test-handlers-XXXXXX";
 
+/* Fault injection is active only during the raw handler call below. */
+enum raw_io_failure {
+	RAW_IO_OK, RAW_IO_FSYNC, RAW_IO_CLOSE, RAW_IO_WRITE_FSYNC,
+	RAW_IO_WRITE_CLOSE, RAW_IO_FSYNC_EINTR, RAW_IO_FSYNC_EINVAL,
+	RAW_IO_FSYNC_EROFS,
+};
+
+static enum raw_io_failure raw_io_failure;
+static unsigned int raw_fsync_calls;
+
+ssize_t __real_write(int fd, const void *buf, size_t count);
+ssize_t __wrap_write(int fd, const void *buf, size_t count);
+int __real_fsync(int fd);
+int __wrap_fsync(int fd);
+int __real_close(int fd);
+int __wrap_close(int fd);
+
+ssize_t __wrap_write(int fd, const void *buf, size_t count)
+{
+	if (raw_io_failure == RAW_IO_WRITE_FSYNC || raw_io_failure == RAW_IO_WRITE_CLOSE) {
+		errno = ENOSPC;
+		return -1;
+	}
+	return __real_write(fd, buf, count);
+}
+
+int __wrap_fsync(int fd)
+{
+	raw_fsync_calls++;
+	if (raw_io_failure == RAW_IO_FSYNC_EINTR) {
+		raw_io_failure = RAW_IO_OK;
+		errno = EINTR;
+		return -1;
+	}
+	if (raw_io_failure == RAW_IO_FSYNC || raw_io_failure == RAW_IO_WRITE_FSYNC) {
+		errno = EIO;
+		return -1;
+	}
+	if (raw_io_failure == RAW_IO_FSYNC_EINVAL || raw_io_failure == RAW_IO_FSYNC_EROFS) {
+		errno = raw_io_failure == RAW_IO_FSYNC_EINVAL ? EINVAL : EROFS;
+		return -1;
+	}
+	return __real_fsync(fd);
+}
+
+int __wrap_close(int fd)
+{
+	int ret = __real_close(fd);
+
+	if (raw_io_failure == RAW_IO_CLOSE || raw_io_failure == RAW_IO_WRITE_CLOSE) {
+		errno = EIO;
+		return -1;
+	}
+	return ret;
+}
+
 static char *path(const char *name)
 {
 	static char buf[4][256];
@@ -195,6 +251,43 @@ static void test_handler_raw(void **state)
 	assert_int_equal(run_image_handler(img), -ENODEV);
 	free_img(img);
 	unlink(path("device"));
+}
+
+static void test_handler_raw_sync_and_close_failures(void **state)
+{
+	const struct {
+		enum raw_io_failure failure;
+		int result;
+		unsigned int syncs;
+	} cases[] = {
+		{ RAW_IO_FSYNC, -EIO, 1 },
+		{ RAW_IO_CLOSE, -EIO, 1 },
+		{ RAW_IO_OK, 0, 1 },
+		{ RAW_IO_WRITE_FSYNC, -ENOSPC, 1 },
+		{ RAW_IO_WRITE_CLOSE, -ENOSPC, 1 },
+		{ RAW_IO_FSYNC_EINTR, 0, 2 },
+		{ RAW_IO_FSYNC_EINVAL, 0, 1 },
+		{ RAW_IO_FSYNC_EROFS, 0, 1 },
+	};
+
+	(void)state;
+	for (size_t i = 0; i < ARRAY_SIZE(cases); i++) {
+		struct img_type *img = new_image("raw", payload, sizeof(payload));
+		unsigned int calls;
+		int ret;
+
+		write_file(path("device-sync"), payload, sizeof(payload));
+		strlcpy(img->device, path("device-sync"), sizeof(img->device));
+		raw_fsync_calls = 0;
+		raw_io_failure = cases[i].failure;
+		ret = run_image_handler(img);
+		raw_io_failure = RAW_IO_OK;
+		calls = raw_fsync_calls;
+		free_img(img);
+		unlink(path("device-sync"));
+		assert_int_equal(ret, cases[i].result);
+		assert_int_equal(calls, cases[i].syncs);
+	}
 }
 
 static void test_handler_rawfile(void **state)
@@ -780,6 +873,7 @@ int main(void)
 	static const struct CMUnitTest tests[] = {
 #ifdef CONFIG_RAW
 		cmocka_unit_test(test_handler_raw),
+		cmocka_unit_test(test_handler_raw_sync_and_close_failures),
 		cmocka_unit_test(test_handler_rawfile),
 		cmocka_unit_test(test_handler_rawfile_atomic),
 		cmocka_unit_test(test_handler_rawfile_invalid_output_size),

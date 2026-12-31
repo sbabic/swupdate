@@ -112,6 +112,7 @@ static int install_raw_image(struct img_type *img,
 {
 	int ret;
 	int fdout;
+	int error;
 
 	int prot_stat = blkprotect(img, false);
 	if (prot_stat < 0)
@@ -129,12 +130,24 @@ static int install_raw_image(struct img_type *img,
 	ret = copyimage(&fdout, img, NULL);
 #endif
 
-	if (prot_stat == 1) {
-		fsync(fdout);  // At least with Linux 4.14 data are not automatically flushed before ro mode is enabled
-		blkprotect(img, true);  // no error handling, keep ret from copyimage
+	/* Flush partial writes too, before restoring device write protection. */
+	do {
+		error = fsync(fdout) < 0 ? errno : 0;
+	} while (error == EINTR);
+	if (error && error != EINVAL && error != EROFS) {
+		ERROR("Cannot synchronize %s: %s", img->device, strerror(error));
+		if (!ret)
+			ret = -error;
 	}
+	if (prot_stat == 1)
+		blkprotect(img, true);
 
-	close(fdout);
+	if (close(fdout) < 0) {
+		error = errno;
+		ERROR("Cannot close %s: %s", img->device, strerror(error));
+		if (!ret)
+			ret = -error;
+	}
 	return ret;
 }
 
