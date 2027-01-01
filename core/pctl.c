@@ -16,6 +16,7 @@
 #include <sys/prctl.h>
 #endif
 #include <errno.h>
+#include <fcntl.h>
 #include <string.h>
 #include <grp.h>
 #include <pthread.h>
@@ -383,7 +384,7 @@ static int __run_cmd(const char *cmd, bgtask *fn, int *fdin)
 	 * child process
 	 */
 	for (i = 0; i < npipes; i++) {
-		if (pipe(pipes[i]) < 0) {
+		if (pipe2(pipes[i], O_CLOEXEC) < 0) {
 			ERROR("Could not create pipes for subprocess, existing...");
 			break;
 		}

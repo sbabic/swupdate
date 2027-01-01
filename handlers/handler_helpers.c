@@ -138,7 +138,7 @@ int bgtask_handler(struct bgtask_handle *bg)
 	/*
 	 * Create one FIFO for each connection to be thread safe
 	 */
-	if (pipe(data_handle.fifo) < 0) {
+	if (pipe2(data_handle.fifo, O_CLOEXEC) < 0) {
 		ERROR("Cannot create internal pipes, exit..");
 		return -EFAULT;
 	}

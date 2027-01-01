@@ -240,6 +240,17 @@ static void test_spawn_verifies_resulting_identity(void **state)
 	ignore_identity_change = false;
 }
 
+static bool inspect_pipes, missing_cloexec;
+
+static int inspect_pipe(int ret, int fds[2])
+{
+	if (!ret && inspect_pipes &&
+	    (!(fcntl(fds[0], F_GETFD) & FD_CLOEXEC) ||
+	     !(fcntl(fds[1], F_GETFD) & FD_CLOEXEC)))
+		missing_cloexec = true;
+	return ret;
+}
+
 static int fail_pipe_at = -1;
 static unsigned int pipe_calls;
 static int canary_pipe[2];
@@ -264,14 +275,14 @@ int __wrap_pipe(int fds[2])
 {
 	if (fail_pipe(fds))
 		return -1;
-	return __real_pipe(fds);
+	return inspect_pipe(__real_pipe(fds), fds);
 }
 
 int __wrap_pipe2(int fds[2], int flags)
 {
 	if (fail_pipe(fds))
 		return -1;
-	return __real_pipe2(fds, flags);
+	return inspect_pipe(__real_pipe2(fds, flags), fds);
 }
 
 static void test_command_pipe_creation_failure(void **state)
@@ -299,6 +310,21 @@ static void test_command_pipe_creation_failure(void **state)
 	}
 }
 
+static void test_command_pipe_cloexec(void **state)
+{
+	pid_t worker = fork_worker();
+
+	(void)state;
+	if (!worker) {
+		int ret;
+
+		inspect_pipes = true;
+		ret = run_system_cmd("exit 0");
+		_exit(!ret && !missing_cloexec ? 0 : 42);
+	}
+	assert_int_equal(wait_worker(worker), 0);
+}
+
 int main(void)
 {
 	const struct CMUnitTest tests[] = {
@@ -309,6 +335,7 @@ int main(void)
 		cmocka_unit_test(test_spawn_identity_syscall_failures),
 		cmocka_unit_test(test_spawn_verifies_resulting_identity),
 		cmocka_unit_test(test_command_pipe_creation_failure),
+		cmocka_unit_test(test_command_pipe_cloexec),
 	};
 
 	return cmocka_run_group_tests_name("pctl", tests, NULL, NULL);
