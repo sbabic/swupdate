@@ -239,6 +239,14 @@ To configure the options:
 
 	make menuconfig
 
+Subprocess identities
+---------------------
+
+The subprocess changes UID/GID when its effective UID is root. Otherwise the
+requested identity must already match its real and effective UID/GID. A mismatch
+terminates the child before its callback or external program starts. Processes
+using non-root capabilities are subject to the same matching requirement.
+
 SELinux subprocess contexts
 ---------------------------
 

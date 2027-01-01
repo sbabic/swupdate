@@ -196,7 +196,7 @@ static int spawn_process(struct swupdate_task *task,
 	sw_sockfd = sockfd[1];
 
 	/* process is running as root, drop privileges */
-	if (getuid() == 0) {
+	if (geteuid() == 0) {
 		/*
 		 * Do not keep the supplementary groups of root
 		 * when running as another user
@@ -215,6 +215,15 @@ static int spawn_process(struct swupdate_task *task,
 			ERROR("setuid: Unable to drop user privileges: %s", strerror(errno));
 			exit(EXIT_FAILURE);
 		}
+	}
+
+	/* Never start a child under an unapplied or only partially applied identity. */
+	if (getuid() != run_as_userid || geteuid() != run_as_userid ||
+	    getgid() != run_as_groupid || getegid() != run_as_groupid) {
+		ERROR("Cannot start %s with requested UID %lu and GID %lu",
+		      task->name, (unsigned long)run_as_userid,
+		      (unsigned long)run_as_groupid);
+		exit(EXIT_FAILURE);
 	}
 
 	/* Apply the requested SELinux context before starting the child process */

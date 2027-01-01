@@ -1,0 +1,255 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: 2026-2027 Michael Glembotzki <Michael.Glembotzki@iris-sensing.com>
+
+#include <stdarg.h>
+#include <stddef.h>
+#include <setjmp.h>
+#include <cmocka.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <grp.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+#include <unistd.h>
+#include <sys/wait.h>
+#include <sys/select.h>
+
+#include "pctl.h"
+#include "swupdate.h"
+
+#define WORKER_TIMEOUT_MS 5000
+
+static long long milliseconds(void)
+{
+	struct timespec now;
+
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	return (long long)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+static pid_t fork_worker(void)
+{
+	pid_t worker = fork();
+
+	assert_true(worker >= 0);
+	if (!worker && setpgid(0, 0) < 0)
+		_exit(43);
+	return worker;
+}
+
+/* A stuck command must fail its test and release the worker's descendants. */
+static int wait_worker(pid_t worker)
+{
+	long long deadline = milliseconds() + WORKER_TIMEOUT_MS;
+	int status;
+	pid_t result;
+
+	for (;;) {
+		result = waitpid(worker, &status, WNOHANG);
+		if (result == worker)
+			break;
+		if ((result < 0 && errno != EINTR) || milliseconds() >= deadline) {
+			kill(-worker, SIGKILL);
+			kill(worker, SIGKILL);
+			while (waitpid(worker, &status, 0) < 0 && errno == EINTR)
+				;
+			fail_msg("pctl worker did not finish normally");
+		}
+		usleep(1000);
+	}
+	if (!WIFEXITED(status))
+		kill(-worker, SIGKILL);
+	assert_true(WIFEXITED(status));
+	return WEXITSTATUS(status);
+}
+
+/* Model credentials only in an isolated worker; never change real test IDs. */
+static bool identity_test;
+static uid_t test_uid, test_euid, target_uid;
+static gid_t test_gid, test_egid, target_gid;
+static unsigned int groups_calls;
+static int fail_identity_call;
+static bool expect_groups_drop, ignore_identity_change;
+
+uid_t __real_getuid(void);
+uid_t __wrap_getuid(void);
+uid_t __wrap_getuid(void)
+{
+	return identity_test ? test_uid : __real_getuid();
+}
+
+uid_t __real_geteuid(void);
+uid_t __wrap_geteuid(void);
+uid_t __wrap_geteuid(void)
+{
+	return identity_test ? test_euid : __real_geteuid();
+}
+
+gid_t __real_getgid(void);
+gid_t __wrap_getgid(void);
+gid_t __wrap_getgid(void)
+{
+	return identity_test ? test_gid : __real_getgid();
+}
+
+gid_t __real_getegid(void);
+gid_t __wrap_getegid(void);
+gid_t __wrap_getegid(void)
+{
+	return identity_test ? test_egid : __real_getegid();
+}
+
+int __real_setgroups(size_t count, const gid_t *groups);
+int __wrap_setgroups(size_t count, const gid_t *groups);
+int __wrap_setgroups(size_t count, const gid_t *groups)
+{
+	if (!identity_test)
+		return __real_setgroups(count, groups);
+	groups_calls++;
+	if (fail_identity_call == 1 || count != 1 || groups[0] != target_gid) {
+		errno = EPERM;
+		return -1;
+	}
+	return 0;
+}
+
+int __real_setgid(gid_t gid);
+int __wrap_setgid(gid_t gid);
+int __wrap_setgid(gid_t gid)
+{
+	if (!identity_test)
+		return __real_setgid(gid);
+	if (fail_identity_call == 2) {
+		errno = EPERM;
+		return -1;
+	}
+	if (!ignore_identity_change) {
+		test_gid = gid;
+		test_egid = gid;
+	}
+	return 0;
+}
+
+int __real_setuid(uid_t uid);
+int __wrap_setuid(uid_t uid);
+int __wrap_setuid(uid_t uid)
+{
+	if (!identity_test)
+		return __real_setuid(uid);
+	if (fail_identity_call == 3) {
+		errno = EPERM;
+		return -1;
+	}
+	if (!ignore_identity_change) {
+		test_uid = uid;
+		test_euid = uid;
+	}
+	return 0;
+}
+
+void __real_notify_init(void);
+void __wrap_notify_init(void);
+void __wrap_notify_init(void)
+{
+	if (!identity_test)
+		__real_notify_init();
+}
+
+static int identity_callback(const char *cfgname, int argc, char **argv)
+{
+	(void)cfgname;
+	(void)argc;
+	(void)argv;
+	/* Distinguish callback execution under incorrect IDs from rejection. */
+	if (test_uid != target_uid || test_euid != target_uid ||
+	    test_gid != target_gid || test_egid != target_gid ||
+	    groups_calls != (unsigned int)expect_groups_drop)
+		_exit(42);
+	return 0;
+}
+
+static void check_spawn_identity(uid_t uid, uid_t euid, gid_t gid, gid_t egid,
+				 uid_t requested_uid, gid_t requested_gid, int expected)
+{
+	pid_t worker = fork_worker();
+
+	if (!worker) {
+		int status;
+
+		/* Keep the supervisor process table and fake credentials private. */
+		identity_test = true;
+		test_uid = uid; test_euid = euid;
+		test_gid = gid; test_egid = egid;
+		target_uid = requested_uid; target_gid = requested_gid;
+		groups_calls = 0;
+		expect_groups_drop = euid == 0 && requested_uid != 0;
+		start_subprocess(SOURCE_UNKNOWN, "identity-test", requested_uid, requested_gid,
+				 NULL, NULL, 0, NULL, identity_callback);
+		if (waitpid(-1, &status, 0) <= 0 || !WIFEXITED(status))
+			_exit(43);
+		_exit(WEXITSTATUS(status));
+	}
+	assert_int_equal(wait_worker(worker), expected);
+}
+
+static void test_spawn_matching_identity(void **state)
+{
+	(void)state;
+	check_spawn_identity(1001, 1001, 1002, 1002, 1001, 1002, EXIT_SUCCESS);
+	check_spawn_identity(0, 0, 0, 0, 0, 0, EXIT_SUCCESS);
+}
+
+static void test_spawn_rejects_unapplied_identity(void **state)
+{
+	(void)state;
+	check_spawn_identity(1001, 1001, 1002, 1002, 2001, 1002, EXIT_FAILURE);
+	check_spawn_identity(1001, 1001, 1002, 1002, 1001, 2002, EXIT_FAILURE);
+	check_spawn_identity(1001, 1001, 1002, 1002, 0, 0, EXIT_FAILURE);
+}
+
+static void test_spawn_rejects_effective_identity_mismatch(void **state)
+{
+	(void)state;
+	check_spawn_identity(1001, 2001, 1002, 1002, 1001, 1002, EXIT_FAILURE);
+	check_spawn_identity(1001, 1001, 1002, 2002, 1001, 1002, EXIT_FAILURE);
+}
+
+static void test_spawn_privileged_identity_drop(void **state)
+{
+	(void)state;
+	check_spawn_identity(0, 0, 0, 0, 2001, 2002, EXIT_SUCCESS);
+	check_spawn_identity(1001, 0, 1002, 0, 2001, 2002, EXIT_SUCCESS);
+}
+
+static void test_spawn_identity_syscall_failures(void **state)
+{
+	(void)state;
+	for (fail_identity_call = 1; fail_identity_call <= 3; fail_identity_call++)
+		check_spawn_identity(0, 0, 0, 0, 2001, 2002, EXIT_FAILURE);
+	fail_identity_call = 0;
+}
+
+static void test_spawn_verifies_resulting_identity(void **state)
+{
+	(void)state;
+	ignore_identity_change = true;
+	check_spawn_identity(0, 0, 0, 0, 2001, 2002, EXIT_FAILURE);
+	ignore_identity_change = false;
+}
+
+int main(void)
+{
+	const struct CMUnitTest tests[] = {
+		cmocka_unit_test(test_spawn_matching_identity),
+		cmocka_unit_test(test_spawn_rejects_unapplied_identity),
+		cmocka_unit_test(test_spawn_rejects_effective_identity_mismatch),
+		cmocka_unit_test(test_spawn_privileged_identity_drop),
+		cmocka_unit_test(test_spawn_identity_syscall_failures),
+		cmocka_unit_test(test_spawn_verifies_resulting_identity),
+	};
+
+	return cmocka_run_group_tests_name("pctl", tests, NULL, NULL);
+}

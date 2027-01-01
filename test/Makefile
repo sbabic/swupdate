@@ -35,6 +35,7 @@ tests-$(CONFIG_MONGOOSE) += test_mongoose_upload_errors
 tests-$(CONFIG_MONGOOSE) += test_mongoose_multipart
 tests-$(CONFIG_MENDER_ARTIFACT) += test_mender_artifact
 tests-y += test_util
+tests-y += test_pctl
 tests-y += test_parser
 tests-y += test_cpio_utils
 tests-y += test_stream_interface
