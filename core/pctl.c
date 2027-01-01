@@ -401,7 +401,8 @@ static int __run_cmd(const char *cmd, bgtask *fn, int *fdin)
 			close(pipes[i][end]);
 			pipes[i][end] = fd;
 		}
-		if (end < 2) {
+		/* The parent monitors these read ends with select(). */
+		if (end < 2 || pipes[i][PIPE_READ] >= FD_SETSIZE) {
 			close(pipes[i][0]);
 			close(pipes[i][1]);
 			break;

@@ -241,6 +241,7 @@ static void test_spawn_verifies_resulting_identity(void **state)
 }
 
 static bool inspect_pipes, missing_cloexec;
+static __thread bool high_command_fd, raised_command_fd;
 
 static int inspect_pipe(int ret, int fds[2])
 {
@@ -248,6 +249,18 @@ static int inspect_pipe(int ret, int fds[2])
 	    (!(fcntl(fds[0], F_GETFD) & FD_CLOEXEC) ||
 	     !(fcntl(fds[1], F_GETFD) & FD_CLOEXEC)))
 		missing_cloexec = true;
+	if (!ret && high_command_fd) {
+		int high = fcntl(fds[0], F_DUPFD_CLOEXEC, FD_SETSIZE);
+
+		if (high < 0) {
+			close(fds[0]);
+			close(fds[1]);
+			return -1;
+		}
+		close(fds[0]);
+		fds[0] = high;
+		raised_command_fd = true;
+	}
 	return ret;
 }
 
@@ -373,6 +386,20 @@ static void test_command_closed_stdin(void **state)
 	check_command_fds(true, true);
 }
 
+static void test_command_rejects_unmonitorable_fd(void **state)
+{
+	int result;
+
+	(void)state;
+	raised_command_fd = false;
+	high_command_fd = true;
+	result = run_system_cmd("exit 0");
+	high_command_fd = false;
+	if (!raised_command_fd)
+		skip();
+	assert_int_equal(result, -EFAULT);
+}
+
 int main(void)
 {
 	const struct CMUnitTest tests[] = {
@@ -387,6 +414,7 @@ int main(void)
 		cmocka_unit_test(test_command_metadata_fds),
 		cmocka_unit_test(test_command_input_and_metadata_fds),
 		cmocka_unit_test(test_command_closed_stdin),
+		cmocka_unit_test(test_command_rejects_unmonitorable_fd),
 	};
 
 	return cmocka_run_group_tests_name("pctl", tests, NULL, NULL);
