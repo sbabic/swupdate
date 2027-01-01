@@ -847,6 +847,42 @@ class SignedEncryptionTest(unittest.TestCase):
                     self.assert_uploaded(session, archive, expected)
                     self.assertEqual(phase_log.read_text().splitlines(), ["preinst", "postinst"])
 
+    def test_temp_directory_preparation_failure_and_recovery(self):
+        for directory, save_stream in itertools.product(("scripts", "datadst"), (False, True)):
+            with self.subTest(directory=directory, save_stream=save_stream):
+                with tempfile.TemporaryDirectory(prefix="swupdate-crypt-") as temporary:
+                    root = Path(temporary)
+                    archive, expected = self.make_update(root, [{"atomic": True}])
+                    destination = next(iter(expected))
+                    with self.running_server(root, save_stream=save_stream) as session:
+                        # Establish a completed transaction and stable daemon FD baseline.
+                        self.assert_uploaded(session, archive, expected)
+                        self.wait_for_log(session, "Waiting for requests...")
+                        fd_directory = Path(f"/proc/{session['process'].pid}/fd")
+                        before_fds = len(list(fd_directory.iterdir())) if fd_directory.exists() else None
+                        destination.write_bytes(b"previous firmware")
+                        blocker = root / "runtime" / directory
+                        blocker.write_bytes(b"not a directory")
+
+                        for dry_run in (False, True):
+                            start = session["log"].stat().st_size
+                            result, log = self.upload_update(session, archive, dry_run=dry_run)
+                            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr + log)
+                            log = self.wait_for_log(session, "Waiting for requests...", start)
+                            self.assertIn("Previous dirs cannot be removed", log)
+                            self.assertIn("Error happened. Not installing", log)
+                            self.assertEqual(destination.read_bytes(), b"previous firmware")
+                            self.assertEqual(blocker.read_bytes(), b"not a directory")
+                            if before_fds is not None:
+                                deadline = time.monotonic() + 2
+                                while len(list(fd_directory.iterdir())) != before_fds and time.monotonic() < deadline:
+                                    time.sleep(0.02)
+                                self.assertEqual(len(list(fd_directory.iterdir())), before_fds, log)
+
+                        blocker.unlink()
+                        # The failed dry-run request must not affect the next real installation.
+                        self.assert_uploaded(session, archive, expected)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -771,6 +771,7 @@ void *network_initializer(void *data)
 	/* handle installation requests (from either source) */
 	while (1) {
 		ret = 0;
+		do_reboot = true;
 
 		/*
 		 * wait for someone to issue an install request.
@@ -792,21 +793,19 @@ void *network_initializer(void *data)
 		notify(START, RECOVERY_NO_ERROR, INFOLEVEL, "Software Update started !");
 		TRACE("Software update started");
 
+		/* Preserve request defaults before preparation can fail. */
+		req = &inst.req;
+		parms = software->parms;
+
 		/* Create directories for scripts/datadst */
 		if (swupdate_remove_directory(SCRIPTS_DIR_SUFFIX) || swupdate_remove_directory(DATADST_DIR_SUFFIX)) {
-			ERROR("Previous dirs cannot be removed, something wrong, skipping...");
-			continue;
+			ERROR("Previous dirs cannot be removed, aborting installation");
+			ret = -EIO;
+			goto out;
 		}
 		swupdate_create_directory(SCRIPTS_DIR_SUFFIX);
 		swupdate_create_directory(DATADST_DIR_SUFFIX);
 
-		req = &inst.req;
-
-		/*
-		 * Save default values, they can be changed by a
-		 * install request
-		 */
-		parms = software->parms;
 		/*
 		 * Check if the dry run flag is overwritten
 		 */
@@ -864,8 +863,11 @@ void *network_initializer(void *data)
 		 	 */
 			ret = extract_files(inst.fd, software);
 		}
-		if (!(inst.fd < 0))
+out:
+		if (!(inst.fd < 0)) {
 			close(inst.fd);
+			inst.fd = -1;
+		}
 
 		if (!software->parms.dry_run && is_bootloader(BOOTLOADER_EBG)) {
 			if (!software->bootloader_transaction_marker) {
