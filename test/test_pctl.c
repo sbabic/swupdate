@@ -12,6 +12,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 #include <unistd.h>
 #include <sys/wait.h>
@@ -19,8 +20,24 @@
 
 #include "pctl.h"
 #include "swupdate.h"
+#include "util.h"
 
 #define WORKER_TIMEOUT_MS 5000
+
+static __thread bool check_command_child, command_exec_failure, fail_command_alloc;
+static __thread pid_t command_parent;
+
+int __real_setenv(const char *name, const char *value, int replace);
+int __wrap_setenv(const char *name, const char *value, int replace);
+char *__real_strerror(int error);
+char *__wrap_strerror(int error);
+int __real_execve(const char *path, char *const argv[], char *const envp[]);
+int __wrap_execve(const char *path, char *const argv[], char *const envp[]);
+/* The old command helper has this fixed /bin/sh execl signature. */
+int __real_execl(const char *path, const char *arg, ...);
+int __wrap_execl(const char *path, const char *arg, ...);
+void *__real_calloc(size_t count, size_t size);
+void *__wrap_calloc(size_t count, size_t size);
 
 static long long milliseconds(void)
 {
@@ -400,9 +417,168 @@ static void test_command_rejects_unmonitorable_fd(void **state)
 	assert_int_equal(result, -EFAULT);
 }
 
+static bool in_command_child(void)
+{
+	return check_command_child && getpid() != command_parent;
+}
+
+static void command_term_handler(int signum)
+{
+	(void)signum;
+	_exit(46);
+}
+
+int __wrap_setenv(const char *name, const char *value, int replace)
+{
+	if (in_command_child() && !command_exec_failure)
+		_exit(42); /* Report the unsafe operation instead of exercising a lock. */
+	return __real_setenv(name, value, replace);
+}
+
+char *__wrap_strerror(int error)
+{
+	if (in_command_child())
+		_exit(43);
+	return __real_strerror(error);
+}
+
+int __wrap_execve(const char *path, char *const argv[], char *const envp[])
+{
+	if (in_command_child() && command_exec_failure) {
+		errno = ENOENT;
+		return -1;
+	}
+	return __real_execve(path, argv, envp);
+}
+
+int __wrap_execl(const char *path, const char *arg, ...)
+{
+	va_list args;
+	const char *option, *command;
+
+	if (in_command_child() && command_exec_failure) {
+		errno = ENOENT;
+		return -1;
+	}
+	va_start(args, arg);
+	option = va_arg(args, const char *);
+	command = va_arg(args, const char *);
+	va_end(args);
+	return __real_execl(path, arg, option, command, (char *)NULL);
+}
+
+void *__wrap_calloc(size_t count, size_t size)
+{
+	if (fail_command_alloc) {
+		fail_command_alloc = false;
+		return NULL;
+	}
+	return __real_calloc(count, size);
+}
+
+static void test_command_preserves_parent_environment(void **state)
+{
+	pid_t worker = fork_worker();
+	(void)state;
+	if (!worker) {
+		setenv("SWUPDATE_INFO_FD", "parent-info", 1);
+		setenv("SWUPDATE_WARN_FD", "parent-warn", 1);
+		setenv("SWUPDATE_COMMAND_FIXTURE", "fixture", 1);
+		int result = run_system_cmd("test \"$SWUPDATE_INFO_FD\" = 3 && "
+			"test \"$SWUPDATE_WARN_FD\" = 4 && test \"$SWUPDATE_COMMAND_FIXTURE\" = fixture");
+		if (result || strcmp(getenv("SWUPDATE_INFO_FD"), "parent-info") ||
+		    strcmp(getenv("SWUPDATE_WARN_FD"), "parent-warn"))
+			_exit(42);
+		/* An empty process environment must also work. */
+		extern char **environ;
+
+		environ = NULL;
+		_exit(run_system_cmd("test \"$SWUPDATE_INFO_FD\" = 3 && "
+			"test \"$SWUPDATE_WARN_FD\" = 4"));
+	}
+	assert_int_equal(wait_worker(worker), 0);
+}
+
+static void check_command_pre_exec(bool fail_exec)
+{
+	pid_t worker = fork_worker();
+
+	if (!worker) {
+		notify_init();
+		wait_threads_ready();
+		loglevel = ERRORLEVEL;
+		sigset_t blocked;
+
+		sigemptyset(&blocked);
+		sigaddset(&blocked, SIGPIPE);
+		sigaddset(&blocked, SIGUSR2);
+		signal(SIGPIPE, SIG_IGN);
+		signal(SIGTERM, command_term_handler);
+		signal(SIGUSR1, SIG_IGN);
+		sigprocmask(SIG_BLOCK, &blocked, NULL);
+		command_parent = getpid();
+		check_command_child = true;
+		command_exec_failure = fail_exec;
+		int result = run_system_cmd("exit 0");
+		struct sigaction action;
+		sigset_t mask;
+
+		if (sigaction(SIGPIPE, NULL, &action) || sigprocmask(SIG_SETMASK, NULL, &mask) ||
+		    action.sa_handler != SIG_IGN || !sigismember(&mask, SIGPIPE) ||
+		    !sigismember(&mask, SIGUSR2))
+			_exit(45);
+		if (sigaction(SIGTERM, NULL, &action) || action.sa_handler != command_term_handler)
+			_exit(49);
+		_exit(result);
+	}
+	assert_int_equal(wait_worker(worker), fail_exec ? 1 : 0);
+}
+
+static void test_command_avoids_child_setenv(void **state)
+{
+	(void)state;
+	check_command_pre_exec(false);
+}
+
+static void test_command_exec_failure_avoids_child_logging(void **state)
+{
+	(void)state;
+	check_command_pre_exec(true);
+}
+
+static void test_command_environment_allocation_failure(void **state)
+{
+	(void)state;
+	fail_command_alloc = true;
+	int result = run_system_cmd("exit 0");
+
+	fail_command_alloc = false;
+	assert_int_equal(result, -ENOMEM);
+}
+
+static int environment_callback(int argc, char **argv)
+{
+	return argc == 1 && !strcmp(argv[0], "fixture") &&
+		!strcmp(getenv("SWUPDATE_INFO_FD"), "3") &&
+		!strcmp(getenv("SWUPDATE_WARN_FD"), "4") ? 7 : 42;
+}
+
+static void test_function_callback_environment_and_status(void **state)
+{
+	char argument[] = "fixture";
+	char *args[] = { argument, NULL };
+	(void)state;
+	assert_int_equal(run_function_background(environment_callback, 1, args), 7);
+}
+
 int main(void)
 {
 	const struct CMUnitTest tests[] = {
+		cmocka_unit_test(test_command_preserves_parent_environment),
+		cmocka_unit_test(test_command_avoids_child_setenv),
+		cmocka_unit_test(test_command_exec_failure_avoids_child_logging),
+		cmocka_unit_test(test_command_environment_allocation_failure),
+		cmocka_unit_test(test_function_callback_environment_and_status),
 		cmocka_unit_test(test_spawn_matching_identity),
 		cmocka_unit_test(test_spawn_rejects_unapplied_identity),
 		cmocka_unit_test(test_spawn_rejects_effective_identity_mismatch),

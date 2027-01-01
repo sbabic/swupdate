@@ -36,6 +36,8 @@
 #define WAIT_ANY (-1)
 #endif
 
+extern char **environ;
+
 typedef struct {
 	int (*exec)(int argc, char **argv);
 	int argc;
@@ -328,6 +330,29 @@ void start_subprocess(sourcetype type, const char *name,
 				  selinux_context, cfgfile, argc, argv, start, NULL);
 }
 
+static char **command_environment(void)
+{
+	static char info[] = "SWUPDATE_INFO_FD=3";
+	static char warn[] = "SWUPDATE_WARN_FD=4";
+	size_t count = 0, used = 0;
+	char **env;
+
+	while (environ && environ[count])
+		count++;
+	env = calloc(count + 3, sizeof(*env));
+	if (!env)
+		return NULL;
+	for (size_t i = 0; i < count; i++) {
+		if (!strncmp(environ[i], "SWUPDATE_INFO_FD=", sizeof("SWUPDATE_INFO_FD=") - 1) ||
+		    !strncmp(environ[i], "SWUPDATE_WARN_FD=", sizeof("SWUPDATE_WARN_FD=") - 1))
+			continue;
+		env[used++] = environ[i];
+	}
+	env[used++] = info;
+	env[used] = warn;
+	return env;
+}
+
 /*
  * run_cmd executes a shell script or an internal function in background
  * in a separate process and intercepts stdout and stderr, writing then to
@@ -350,6 +375,7 @@ static int __run_cmd(const char *cmd, bgtask *fn, int *fdin)
 	int const PIPE_READ = 0;
 	int const PIPE_WRITE = 1;
 	int wstatus, i;
+	char **child_env;
 	bool execute_function = !(cmd && strnlen(cmd, SWUPDATE_GENERAL_STRING_SIZE)) && fn;
 
 	/*
@@ -378,6 +404,10 @@ static int __run_cmd(const char *cmd, bgtask *fn, int *fdin)
 			return -EINVAL;
 		}
 	}
+
+	child_env = command_environment();
+	if (!child_env)
+		return -ENOMEM;
 
 	/*
 	 * Creates pipes to intercept stdout and stderr of the
@@ -413,16 +443,19 @@ static int __run_cmd(const char *cmd, bgtask *fn, int *fdin)
 			close(pipes[i][0]);
 			close(pipes[i][1]);
 		}
+		free(child_env);
 		return -EFAULT;
 	}
 
 	process_id = fork();
+	int fork_error = errno;
 	if (process_id < 0) {
-		ERROR("fork fails : %s", strerror(errno));
+		ERROR("fork fails : %s", strerror(fork_error));
 		for (i = 0; i < npipes; i++) {
 			close(pipes[i][PIPE_READ]);
 			close(pipes[i][PIPE_WRITE]);
 		}
+		free(child_env);
 		return -EFAULT;
 	}
 
@@ -446,10 +479,9 @@ static int __run_cmd(const char *cmd, bgtask *fn, int *fdin)
 		 * numbers for convenience */
 		if (dup2(pipes[2][PIPE_WRITE], 3) < 0)
 			_exit(errno);
-		setenv("SWUPDATE_INFO_FD", "3", 1);
 		if (dup2(pipes[3][PIPE_WRITE], 4) < 0)
 			_exit(errno);
-		setenv("SWUPDATE_WARN_FD", "4", 1);
+		environ = child_env;
 
 		/* close all pipes, not used anymore */
 		for (i = 0; i < npipes; i++) {
@@ -465,9 +497,11 @@ static int __run_cmd(const char *cmd, bgtask *fn, int *fdin)
 		}
 
 		if (!execute_function) {
+			char *args[] = { (char *)"sh", (char *)"-c", (char *)cmd, NULL };
+			const char error[] = "Cannot execute /bin/sh\n";
 			reset_sigpipe();
-			execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
-			ERROR("Process %s cannot be started: %s", cmd, strerror(errno));
+			execve("/bin/sh", args, child_env);
+			ret = write(STDERR_FILENO, error, sizeof(error) - 1);
 			_exit(1);
 		} else {
 			ret = fn->exec(fn->argc, fn->argv);
@@ -476,6 +510,7 @@ static int __run_cmd(const char *cmd, bgtask *fn, int *fdin)
 			_exit(ret);
 		}
 	} else {
+		free(child_env);
 		int fds[npipes];
 		int fdmax = 0;
 		pid_t w;
