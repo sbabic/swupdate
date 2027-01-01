@@ -376,6 +376,7 @@ static int __run_cmd(const char *cmd, bgtask *fn, int *fdin)
 	int const PIPE_WRITE = 1;
 	int wstatus, i;
 	char **child_env;
+	sigset_t saved_mask;
 	bool execute_function = !(cmd && strnlen(cmd, SWUPDATE_GENERAL_STRING_SIZE)) && fn;
 
 	/*
@@ -447,8 +448,25 @@ static int __run_cmd(const char *cmd, bgtask *fn, int *fdin)
 		return -EFAULT;
 	}
 
+	if (!execute_function) {
+		sigset_t blocked;
+		int err;
+
+		sigfillset(&blocked);
+		err = pthread_sigmask(SIG_SETMASK, &blocked, &saved_mask);
+		if (err) {
+			for (i = 0; i < npipes; i++) {
+				close(pipes[i][PIPE_READ]);
+				close(pipes[i][PIPE_WRITE]);
+			}
+			free(child_env);
+			return -err;
+		}
+	}
 	process_id = fork();
 	int fork_error = errno;
+	if (process_id != 0 && !execute_function)
+		pthread_sigmask(SIG_SETMASK, &saved_mask, NULL);
 	if (process_id < 0) {
 		ERROR("fork fails : %s", strerror(fork_error));
 		for (i = 0; i < npipes; i++) {
@@ -499,7 +517,20 @@ static int __run_cmd(const char *cmd, bgtask *fn, int *fdin)
 		if (!execute_function) {
 			char *args[] = { (char *)"sh", (char *)"-c", (char *)cmd, NULL };
 			const char error[] = "Cannot execute /bin/sh\n";
+			struct sigaction action, defaults = { .sa_handler = SIG_DFL };
+
+			sigemptyset(&defaults.sa_mask);
+			/* Match exec semantics before unblocking inherited app handlers. */
+			for (int sig = 1; sig < NSIG; sig++) {
+				if (sigaction(sig, NULL, &action) == 0 &&
+				    action.sa_handler != SIG_IGN && action.sa_handler != SIG_DFL &&
+				    sigaction(sig, &defaults, NULL) < 0)
+					_exit(errno);
+			}
 			reset_sigpipe();
+			sigdelset(&saved_mask, SIGPIPE);
+			if (sigprocmask(SIG_SETMASK, &saved_mask, NULL) < 0)
+				_exit(errno);
 			execve("/bin/sh", args, child_env);
 			ret = write(STDERR_FILENO, error, sizeof(error) - 1);
 			_exit(1);

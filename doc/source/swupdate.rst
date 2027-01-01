@@ -247,6 +247,21 @@ requested identity must already match its real and effective UID/GID. A mismatch
 terminates the child before its callback or external program starts. Processes
 using non-root capabilities are subject to the same matching requirement.
 
+External command helpers
+------------------------
+
+External command helpers prepare the environment and pipes in the parent.
+The child uses only async-signal-safe operations before ``execve``. Signals are
+blocked across fork; caught handlers are reset before the original mask is
+restored, with SIGPIPE reset and unblocked for the command. The parent's signal
+state and environment are preserved. Standard output, standard error, optional
+standard input, and the INFO/WARN descriptors 3/4 remain available to commands.
+
+Function helpers still execute callbacks directly after fork. Their callbacks
+and linked libraries require a separate fork-safety assessment. The in-tree
+caller is the optional Btrfs libmkfs integration; the command-path guarantees
+do not make arbitrary function callbacks safe in a multithreaded process.
+
 SELinux subprocess contexts
 ---------------------------
 

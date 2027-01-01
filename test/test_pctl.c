@@ -444,6 +444,19 @@ char *__wrap_strerror(int error)
 
 int __wrap_execve(const char *path, char *const argv[], char *const envp[])
 {
+	if (in_command_child()) {
+		struct sigaction action;
+		sigset_t mask;
+
+		if (sigaction(SIGPIPE, NULL, &action) || sigprocmask(SIG_SETMASK, NULL, &mask) ||
+		    action.sa_handler != SIG_DFL || sigismember(&mask, SIGPIPE) ||
+		    !sigismember(&mask, SIGUSR2))
+			_exit(44);
+		if (sigaction(SIGTERM, NULL, &action) || action.sa_handler != SIG_DFL)
+			_exit(47);
+		if (sigaction(SIGUSR1, NULL, &action) || action.sa_handler != SIG_IGN)
+			_exit(48);
+	}
 	if (in_command_child() && command_exec_failure) {
 		errno = ENOENT;
 		return -1;
