@@ -240,6 +240,65 @@ static void test_spawn_verifies_resulting_identity(void **state)
 	ignore_identity_change = false;
 }
 
+static int fail_pipe_at = -1;
+static unsigned int pipe_calls;
+static int canary_pipe[2];
+
+int __real_pipe(int fds[2]);
+int __real_pipe2(int fds[2], int flags);
+int __wrap_pipe(int fds[2]);
+int __wrap_pipe2(int fds[2], int flags);
+
+static bool fail_pipe(int fds[2])
+{
+	if (fail_pipe_at < 0 || pipe_calls++ != (unsigned int)fail_pipe_at)
+		return false;
+	/* Seed the unused slot so an accidental cleanup close is observable. */
+	fds[0] = canary_pipe[0];
+	fds[1] = canary_pipe[1];
+	errno = EMFILE;
+	return true;
+}
+
+int __wrap_pipe(int fds[2])
+{
+	if (fail_pipe(fds))
+		return -1;
+	return __real_pipe(fds);
+}
+
+int __wrap_pipe2(int fds[2], int flags)
+{
+	if (fail_pipe(fds))
+		return -1;
+	return __real_pipe2(fds, flags);
+}
+
+static void test_command_pipe_creation_failure(void **state)
+{
+	(void)state;
+	for (int failed = 0; failed < 3; failed += 2) {
+		pid_t worker = fork_worker();
+
+		if (!worker) {
+			int ret, preserved;
+
+			if (pipe(canary_pipe) < 0)
+				_exit(43);
+			pipe_calls = 0;
+			fail_pipe_at = failed;
+			ret = run_system_cmd("exit 0");
+			fail_pipe_at = -1;
+			preserved = fcntl(canary_pipe[0], F_GETFD) >= 0 &&
+				fcntl(canary_pipe[1], F_GETFD) >= 0;
+			close(canary_pipe[0]);
+			close(canary_pipe[1]);
+			_exit(ret == -EFAULT && preserved ? 0 : 42);
+		}
+		assert_int_equal(wait_worker(worker), 0);
+	}
+}
+
 int main(void)
 {
 	const struct CMUnitTest tests[] = {
@@ -249,6 +308,7 @@ int main(void)
 		cmocka_unit_test(test_spawn_privileged_identity_drop),
 		cmocka_unit_test(test_spawn_identity_syscall_failures),
 		cmocka_unit_test(test_spawn_verifies_resulting_identity),
+		cmocka_unit_test(test_command_pipe_creation_failure),
 	};
 
 	return cmocka_run_group_tests_name("pctl", tests, NULL, NULL);

@@ -389,10 +389,9 @@ static int __run_cmd(const char *cmd, bgtask *fn, int *fdin)
 		}
 	}
 	if (i < npipes) {
-		while (i >= 0) {
+		while (--i >= 0) {
 			close(pipes[i][0]);
 			close(pipes[i][1]);
-			i--;
 		}
 		return -EFAULT;
 	}
