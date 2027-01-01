@@ -325,6 +325,54 @@ static void test_command_pipe_cloexec(void **state)
 	assert_int_equal(wait_worker(worker), 0);
 }
 
+static void check_command_fds(bool input_required, bool close_stdin)
+{
+	pid_t worker = fork_worker();
+
+	if (!worker) {
+		const char *metadata =
+			"printf info >&$SWUPDATE_INFO_FD && printf warn >&$SWUPDATE_WARN_FD";
+		const char *input_command =
+			"read value && test \"$value\" = fixture && printf info >&$SWUPDATE_INFO_FD && "
+			"printf warn >&$SWUPDATE_WARN_FD";
+		int input[2], ret;
+
+		for (int fd = 3; fd < 64; fd++)
+			close(fd);
+		if (close_stdin)
+			close(STDIN_FILENO);
+		if (input_required) {
+			if (pipe2(input, O_CLOEXEC) || write(input[1], "fixture\n", 8) != 8)
+				_exit(43);
+			ret = run_system_cmd_with_fdin(input_command, input);
+			close(input[0]);
+			close(input[1]);
+		} else {
+			ret = run_system_cmd(metadata);
+		}
+		_exit(ret);
+	}
+	assert_int_equal(wait_worker(worker), 0);
+}
+
+static void test_command_metadata_fds(void **state)
+{
+	(void)state;
+	check_command_fds(false, false);
+}
+
+static void test_command_input_and_metadata_fds(void **state)
+{
+	(void)state;
+	check_command_fds(true, false);
+}
+
+static void test_command_closed_stdin(void **state)
+{
+	(void)state;
+	check_command_fds(true, true);
+}
+
 int main(void)
 {
 	const struct CMUnitTest tests[] = {
@@ -336,6 +384,9 @@ int main(void)
 		cmocka_unit_test(test_spawn_verifies_resulting_identity),
 		cmocka_unit_test(test_command_pipe_creation_failure),
 		cmocka_unit_test(test_command_pipe_cloexec),
+		cmocka_unit_test(test_command_metadata_fds),
+		cmocka_unit_test(test_command_input_and_metadata_fds),
+		cmocka_unit_test(test_command_closed_stdin),
 	};
 
 	return cmocka_run_group_tests_name("pctl", tests, NULL, NULL);

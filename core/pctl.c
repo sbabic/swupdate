@@ -388,6 +388,24 @@ static int __run_cmd(const char *cmd, bgtask *fn, int *fdin)
 			ERROR("Could not create pipes for subprocess, existing...");
 			break;
 		}
+		/* Keep sources away from the child targets 0..4, including closed stdio. */
+		int end;
+
+		for (end = 0; end < 2; end++) {
+			if (pipes[i][end] > 4)
+				continue;
+			int fd = fcntl(pipes[i][end], F_DUPFD_CLOEXEC, 5);
+
+			if (fd < 0)
+				break;
+			close(pipes[i][end]);
+			pipes[i][end] = fd;
+		}
+		if (end < 2) {
+			close(pipes[i][0]);
+			close(pipes[i][1]);
+			break;
+		}
 	}
 	if (i < npipes) {
 		while (--i >= 0) {
@@ -420,6 +438,9 @@ static int __run_cmd(const char *cmd, bgtask *fn, int *fdin)
 		if (fdin && (dup2(fdin[0], STDIN_FILENO) < 0))
 			_exit(errno);
 
+		if (fdin && fcntl(STDIN_FILENO, F_SETFD, 0) < 0)
+			_exit(errno);
+
 		/* posix sh cannot use fd >= 10, so dup these to lower
 		 * numbers for convenience */
 		if (dup2(pipes[2][PIPE_WRITE], 3) < 0)
@@ -434,11 +455,13 @@ static int __run_cmd(const char *cmd, bgtask *fn, int *fdin)
 			close(pipes[i][PIPE_READ]);
 			close(pipes[i][PIPE_WRITE]);
 		}
-		/*
-		 * close the write part of the pipe
-		 */
-		if (fdin)
-			close(fdin[1]);
+		/* Original descriptors 3/4 now belong to the metadata channels. */
+		if (fdin) {
+			if (fdin[0] > 4)
+				close(fdin[0]);
+			if (fdin[1] > 4)
+				close(fdin[1]);
+		}
 
 		if (!execute_function) {
 			reset_sigpipe();
