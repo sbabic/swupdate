@@ -57,7 +57,7 @@ static void usage_gethawkbitstatus(const char *program) {
 }
 
 static void usage_setversion(const char *program) {
-	fprintf(stdout, "\t %s <minversion> <maxversion> <current>\n", program);
+	fprintf(stdout, "\t %s <minversion> <maxversion> <current> [type]\n", program);
 }
 
 static void usage_send_to_hawkbit(const char *program) {
@@ -427,15 +427,15 @@ static int sendaes(cmd_t *cmd, int argc, char *argv[]) {
 
 static int setversions(cmd_t *cmd, int argc, char *argv[]) {
 	char *type = NULL;
-	if (argc < 4) {
+	if (argc != 4 && argc != 5) {
 		cmd->usage(argv[0]);
 		return 1;
 	}
 
 	if (argc == 5)
-		type = argv[5];
+		type = argv[4];
 
-	if (swupdate_set_version_range_type(type, argv[2], argv[3], argv[4])) {
+	if (swupdate_set_version_range_type(type, argv[1], argv[2], argv[3])) {
 		fprintf(stderr, "Error IPC setting versions\n");
 		return 1;
 	}

@@ -42,8 +42,10 @@ DESCRIPTION
 aes <key> <ivt>
         AES key to be used for decryption
 
-setversion <min> <max> <current>
-        configure the accepted range of versions
+setversion <min> <max> <current> [type]
+        configure the accepted range of versions for the optional update type;
+        if omitted, the default update type is used. Set these values before
+        requesting an installation.
 
 hawkbitcfg
         configuration for Hawkbit Module
